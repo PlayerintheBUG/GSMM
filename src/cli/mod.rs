@@ -1,15 +1,15 @@
-pub mod interactive;
 pub mod commands;
+pub mod interactive;
 
 pub use commands::{handle_command, handle_console_input};
 
-use std::path::PathBuf;
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(name = "gsmm")]
 #[command(author = "PlayerintheBUG")]
-#[command(version = "0.2.0")]
+#[command(version)]
 #[command(about = "Lightweight Minecraft Server Manager (CLI & Web UI)", long_about = None)]
 pub struct Cli {
     /// Directory del server (default: directory corrente)
@@ -50,9 +50,14 @@ pub enum Commands {
         /// RAM massima in MB per questo avvio (opzionale)
         #[arg(short = 'r', long)]
         ram: Option<u32>,
+
+        /// Modalità supervisore senza console (per systemd/Task Scheduler):
+        /// log su stdout, SIGTERM/SIGINT = arresto graceful
+        #[arg(short = 'D', long)]
+        daemon: bool,
     },
 
-    /// Arresta il server in esecuzione
+    /// Arresta il server (se gestito da GSMM in questa directory, via lock file)
     Stop,
 
     /// Mostra lo stato del server e la configurazione
@@ -73,8 +78,9 @@ pub enum Commands {
         backup: Option<bool>,
     },
 
-    /// Crea un archivio di backup del mondo e delle configurazioni
-    Backup,
+    /// Backup del mondo e delle configurazioni (crea / elenca / ripristina)
+    #[command(subcommand)]
+    Backup(BackupCommands),
 
     /// Gestione delle mod da Modrinth
     #[command(subcommand)]
@@ -92,6 +98,10 @@ pub enum Commands {
         /// Porta su cui avviare il server web (default: 8080)
         #[arg(short, long, default_value = "8080")]
         port: u16,
+
+        /// Indirizzo di ascolto (default: 0.0.0.0; usa 127.0.0.1 per solo locale)
+        #[arg(short = 'H', long, default_value = "0.0.0.0")]
+        host: String,
 
         /// Non aprire automaticamente il browser
         #[arg(long)]
@@ -150,6 +160,29 @@ pub enum ServiceCommands {
     Status {
         /// Nome del servizio
         name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BackupCommands {
+    /// Crea un nuovo backup del mondo e delle configurazioni
+    Create {
+        /// Quanti backup mantenere (i più vecchi vengono eliminati, default 10)
+        #[arg(short, long, default_value = "10")]
+        keep: usize,
+    },
+
+    /// Elenca i backup disponibili
+    List,
+
+    /// Ripristina un backup (sovrascrive mondo e configurazioni)
+    Restore {
+        /// Nome o percorso del file .tar.gz (default: cerca in backups/)
+        file: String,
+
+        /// Non chiedere conferma
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
 }
 

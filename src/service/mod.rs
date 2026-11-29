@@ -1,6 +1,6 @@
-use std::path::Path;
 use anyhow::Result;
 use colored::*;
+use std::path::Path;
 
 /// Installa GSMM come servizio systemd (Linux) o Task Scheduler (Windows).
 ///
@@ -8,7 +8,11 @@ use colored::*;
 /// - `server_dir`: cartella del server Minecraft
 /// - `server_name`: nome identificativo del servizio
 /// - `binary_path`: percorso assoluto al binario gsmm (se None, usa `which gsmm` o il binario corrente)
-pub async fn install_service(server_dir: &Path, server_name: &str, binary_path: Option<&str>) -> Result<()> {
+pub async fn install_service(
+    server_dir: &Path,
+    server_name: &str,
+    binary_path: Option<&str>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         install_systemd(server_dir, server_name, binary_path).await
@@ -74,7 +78,10 @@ pub async fn service_status(server_name: &str) -> Result<()> {
 
     #[cfg(not(target_os = "linux"))]
     {
-        println!("Stato del servizio '{}': controlla il gestore servizi del tuo sistema.", server_name);
+        println!(
+            "Stato del servizio '{}': controlla il gestore servizi del tuo sistema.",
+            server_name
+        );
     }
 
     Ok(())
@@ -83,7 +90,11 @@ pub async fn service_status(server_name: &str) -> Result<()> {
 // ─── Linux / systemd ─────────────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
-async fn install_systemd(server_dir: &Path, server_name: &str, binary_path: Option<&str>) -> Result<()> {
+async fn install_systemd(
+    server_dir: &Path,
+    server_name: &str,
+    binary_path: Option<&str>,
+) -> Result<()> {
     let unit_name = format!("gsmm-{}", server_name);
     let service_file = format!("/etc/systemd/system/{}.service", unit_name);
 
@@ -94,13 +105,18 @@ async fn install_systemd(server_dir: &Path, server_name: &str, binary_path: Opti
         which_gsmm()
     };
 
-    let abs_dir = server_dir.canonicalize()
+    let abs_dir = server_dir
+        .canonicalize()
         .unwrap_or_else(|_| server_dir.to_path_buf());
 
     // Rileva l'utente corrente per il campo User=
     let current_user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| "root".to_string());
+
+    // systemd accetta le doppie virgolette in ExecStart: indispensabile per
+    // percorsi con spazi (es. /opt/My Servers/gsmm).
+    let quoted_bin = format!("\"{}\"", bin.replace('"', ""));
 
     let unit_content = format!(
         "[Unit]\n\
@@ -112,9 +128,14 @@ async fn install_systemd(server_dir: &Path, server_name: &str, binary_path: Opti
          Type=simple\n\
          User={user}\n\
          WorkingDirectory={dir}\n\
-         ExecStart={bin} start\n\
-         Restart=always\n\
+         ExecStart={quoted_bin} start --daemon\n\
+         # on-failure e non always: un `gsmm stop` volontario (exit 0) non deve\n\
+         # essere riavviato da systemd — la policy di riavvio del MINECRAFT server\n\
+         # è già gestita internamente da GSMM (auto-restart).\n\
+         Restart=on-failure\n\
          RestartSec=10\n\
+         # 143 = JVM terminata via SIGTERM (arresto esterno volontario)\n\
+         SuccessExitStatus=143\n\
          StandardOutput=journal\n\
          StandardError=journal\n\
          \n\
@@ -123,38 +144,74 @@ async fn install_systemd(server_dir: &Path, server_name: &str, binary_path: Opti
         name = server_name,
         user = current_user,
         dir = abs_dir.display(),
-        bin = bin,
+        quoted_bin = quoted_bin,
     );
 
     // Prova a scrivere direttamente il file di sistema
     // Se non si hanno i permessi, mostra le istruzioni per farlo manualmente
     match std::fs::write(&service_file, &unit_content) {
         Ok(_) => {
-            println!("{}", format!("✓ File servizio scritto in: {}", service_file).green().bold());
+            println!(
+                "{}",
+                format!("✓ File servizio scritto in: {}", service_file)
+                    .green()
+                    .bold()
+            );
             // Ricarica systemd e abilita il servizio
             let _ = tokio::process::Command::new("systemctl")
                 .args(["daemon-reload"])
-                .status().await;
+                .status()
+                .await;
             let _ = tokio::process::Command::new("systemctl")
                 .args(["enable", &format!("{}.service", unit_name)])
-                .status().await;
-            println!("{}", format!("✓ Servizio '{}' abilitato all'avvio!", unit_name).green().bold());
-            println!("  Avvia subito con: {}", format!("sudo systemctl start {}", unit_name).yellow());
+                .status()
+                .await;
+            println!(
+                "{}",
+                format!("✓ Servizio '{}' abilitato all'avvio!", unit_name)
+                    .green()
+                    .bold()
+            );
+            println!(
+                "  Avvia subito con: {}",
+                format!("sudo systemctl start {}", unit_name).yellow()
+            );
         }
         Err(_) => {
             // Non si hanno i permessi root: mostra come farlo manualmente
-            println!("{}", "⚠️  Permessi insufficienti per scrivere in /etc/systemd/system/".yellow().bold());
-            println!("{}", "   Esegui i seguenti comandi come root per installare il servizio:\n".white());
+            println!(
+                "{}",
+                "⚠️  Permessi insufficienti per scrivere in /etc/systemd/system/"
+                    .yellow()
+                    .bold()
+            );
+            println!(
+                "{}",
+                "   Esegui i seguenti comandi come root per installare il servizio:\n".white()
+            );
 
-            // Scrivi il file in /tmp e mostra le istruzioni
-            let tmp_file = format!("/tmp/{}.service", unit_name);
+            // Scrivi il file in /tmp (nome non prevedibile: evita collisioni/symlink
+            // attack tra utenti sulla stessa macchina) e mostra le istruzioni
+            let tmp_file = format!("/tmp/gsmm-{}.service", uuid::Uuid::new_v4());
             std::fs::write(&tmp_file, &unit_content)?;
-            println!("  {}", format!("sudo cp {} {}", tmp_file, service_file).cyan());
+            println!(
+                "  {}",
+                format!("sudo cp {} {}", tmp_file, service_file).cyan()
+            );
             println!("  {}", "sudo systemctl daemon-reload".cyan());
-            println!("  {}", format!("sudo systemctl enable {}.service", unit_name).cyan());
-            println!("  {}", format!("sudo systemctl start {}.service", unit_name).cyan());
+            println!(
+                "  {}",
+                format!("sudo systemctl enable {}.service", unit_name).cyan()
+            );
+            println!(
+                "  {}",
+                format!("sudo systemctl start {}.service", unit_name).cyan()
+            );
             println!();
-            println!("{}", format!("  Il file servizio è stato salvato in: {}", tmp_file).white());
+            println!(
+                "{}",
+                format!("  Il file servizio è stato salvato in: {}", tmp_file).white()
+            );
         }
     }
 
@@ -168,22 +225,39 @@ async fn uninstall_systemd(server_name: &str) -> Result<()> {
 
     let _ = tokio::process::Command::new("systemctl")
         .args(["stop", &format!("{}.service", unit_name)])
-        .status().await;
+        .status()
+        .await;
     let _ = tokio::process::Command::new("systemctl")
         .args(["disable", &format!("{}.service", unit_name)])
-        .status().await;
+        .status()
+        .await;
 
     match std::fs::remove_file(&service_file) {
         Ok(_) => {
             let _ = tokio::process::Command::new("systemctl")
                 .args(["daemon-reload"])
-                .status().await;
-            println!("{}", format!("✓ Servizio '{}' rimosso con successo.", unit_name).green().bold());
+                .status()
+                .await;
+            println!(
+                "{}",
+                format!("✓ Servizio '{}' rimosso con successo.", unit_name)
+                    .green()
+                    .bold()
+            );
         }
         Err(_) => {
-            println!("{}", "⚠️  Permessi insufficienti. Esegui manualmente:".yellow());
-            println!("  {}", format!("sudo systemctl stop {}.service", unit_name).cyan());
-            println!("  {}", format!("sudo systemctl disable {}.service", unit_name).cyan());
+            println!(
+                "{}",
+                "⚠️  Permessi insufficienti. Esegui manualmente:".yellow()
+            );
+            println!(
+                "  {}",
+                format!("sudo systemctl stop {}.service", unit_name).cyan()
+            );
+            println!(
+                "  {}",
+                format!("sudo systemctl disable {}.service", unit_name).cyan()
+            );
             println!("  {}", format!("sudo rm {}", service_file).cyan());
             println!("  {}", "sudo systemctl daemon-reload".cyan());
         }
@@ -195,15 +269,25 @@ async fn uninstall_systemd(server_name: &str) -> Result<()> {
 // ─── macOS / launchd ──────────────────────────────────────────────────────────
 
 #[cfg(target_os = "macos")]
-async fn install_launchd(server_dir: &Path, server_name: &str, binary_path: Option<&str>) -> Result<()> {
+async fn install_launchd(
+    server_dir: &Path,
+    server_name: &str,
+    binary_path: Option<&str>,
+) -> Result<()> {
     let label = format!("com.gsmm.{}", server_name);
     let plist_dir = dirs::home_dir()
         .ok_or_else(|| anyhow::anyhow!("Home directory non trovata"))?
         .join("Library/LaunchAgents");
     let plist_file = plist_dir.join(format!("{}.plist", label));
 
-    let bin = if let Some(b) = binary_path { b.to_string() } else { which_gsmm() };
-    let abs_dir = server_dir.canonicalize().unwrap_or_else(|_| server_dir.to_path_buf());
+    let bin = if let Some(b) = binary_path {
+        b.to_string()
+    } else {
+        which_gsmm()
+    };
+    let abs_dir = server_dir
+        .canonicalize()
+        .unwrap_or_else(|_| server_dir.to_path_buf());
 
     let plist_content = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -212,7 +296,7 @@ async fn install_launchd(server_dir: &Path, server_name: &str, binary_path: Opti
          <dict>\n\
            <key>Label</key><string>{label}</string>\n\
            <key>ProgramArguments</key>\n\
-           <array><string>{bin}</string><string>start</string></array>\n\
+           <array><string>{bin}</string><string>start</string><string>--daemon</string></array>\n\
            <key>WorkingDirectory</key><string>{dir}</string>\n\
            <key>RunAtLoad</key><true/>\n\
            <key>KeepAlive</key><true/>\n\
@@ -230,9 +314,15 @@ async fn install_launchd(server_dir: &Path, server_name: &str, binary_path: Opti
 
     let _ = tokio::process::Command::new("launchctl")
         .args(["load", plist_file.to_str().unwrap_or("")])
-        .status().await;
+        .status()
+        .await;
 
-    println!("{}", format!("✓ Servizio LaunchAgent '{}' installato!", label).green().bold());
+    println!(
+        "{}",
+        format!("✓ Servizio LaunchAgent '{}' installato!", label)
+            .green()
+            .bold()
+    );
     println!("  Il server si avvierà automaticamente al login.");
     Ok(())
 }
@@ -246,40 +336,64 @@ async fn uninstall_launchd(server_name: &str) -> Result<()> {
 
     let _ = tokio::process::Command::new("launchctl")
         .args(["unload", plist_file.to_str().unwrap_or("")])
-        .status().await;
+        .status()
+        .await;
 
     if plist_file.exists() {
         std::fs::remove_file(&plist_file)?;
     }
 
-    println!("{}", format!("✓ Servizio '{}' rimosso.", label).green().bold());
+    println!(
+        "{}",
+        format!("✓ Servizio '{}' rimosso.", label).green().bold()
+    );
     Ok(())
 }
 
 // ─── Windows / Task Scheduler ────────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
-async fn install_windows_task(server_dir: &Path, server_name: &str, binary_path: Option<&str>) -> Result<()> {
+async fn install_windows_task(
+    server_dir: &Path,
+    server_name: &str,
+    binary_path: Option<&str>,
+) -> Result<()> {
     let task_name = format!("GSMM_{}", server_name);
-    let bin = if let Some(b) = binary_path { b.to_string() } else { which_gsmm() };
-    let abs_dir = server_dir.canonicalize().unwrap_or_else(|_| server_dir.to_path_buf());
+    let bin = if let Some(b) = binary_path {
+        b.to_string()
+    } else {
+        which_gsmm()
+    };
+    let abs_dir = server_dir
+        .canonicalize()
+        .unwrap_or_else(|_| server_dir.to_path_buf());
 
     // schtasks /Create per avvio automatico
     let out = tokio::process::Command::new("schtasks")
         .args([
             "/Create",
-            "/TN", &task_name,
-            "/TR", &format!("\"{}\" start", bin),
-            "/SC", "ONSTART",
-            "/RU", "SYSTEM",
-            "/RL", "HIGHEST",
+            "/TN",
+            &task_name,
+            "/TR",
+            &format!("\"{}\" start --daemon", bin),
+            "/SC",
+            "ONSTART",
+            "/RU",
+            "SYSTEM",
+            "/RL",
+            "HIGHEST",
             "/F", // Forza sovrascrittura se esiste
         ])
         .output()
         .await?;
 
     if out.status.success() {
-        println!("{}", format!("✓ Task '{}' creato in Task Scheduler Windows!", task_name).green().bold());
+        println!(
+            "{}",
+            format!("✓ Task '{}' creato in Task Scheduler Windows!", task_name)
+                .green()
+                .bold()
+        );
         println!("  Il server si avvierà automaticamente ad ogni avvio di Windows.");
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -298,7 +412,12 @@ async fn uninstall_windows_task(server_name: &str) -> Result<()> {
         .await?;
 
     if out.status.success() {
-        println!("{}", format!("✓ Task '{}' rimosso da Task Scheduler.", task_name).green().bold());
+        println!(
+            "{}",
+            format!("✓ Task '{}' rimosso da Task Scheduler.", task_name)
+                .green()
+                .bold()
+        );
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
         anyhow::bail!("Errore nella rimozione del task: {}", err);

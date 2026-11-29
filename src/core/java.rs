@@ -1,7 +1,7 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use anyhow::{Context, Result};
 use colored::*;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Debug, Clone)]
 pub struct JavaInfo {
@@ -45,7 +45,9 @@ pub fn detect_java(custom_path: Option<&str>) -> Result<JavaInfo> {
     };
 
     if candidate_paths.is_empty() {
-        anyhow::bail!("Nessun eseguibile Java trovato nel sistema! Installa un JDK (Java 17 o 21).");
+        anyhow::bail!(
+            "Nessun eseguibile Java trovato nel sistema! Installa un JDK (Java 17 o 21)."
+        );
     }
 
     for path in &candidate_paths {
@@ -54,7 +56,90 @@ pub fn detect_java(custom_path: Option<&str>) -> Result<JavaInfo> {
         }
     }
 
-    anyhow::bail!("Nessuna installazione valida di Java trovata tra i candidati: {:?}", candidate_paths);
+    anyhow::bail!(
+        "Nessuna installazione valida di Java trovata tra i candidati: {:?}",
+        candidate_paths
+    );
+}
+
+/// Trova un eseguibile Java adeguato alla versione Minecraft richiesta.
+///
+/// Con un percorso custom esplicito si usa quello, segnalando solo un eventuale
+/// mismatch. Altrimenti si scandiscono i candidati standard e si preferisce
+/// quello con major version uguale a quella raccomandata per la versione MC;
+/// in assenza si sceglie il candidato valido con major più vicino (tie-break:
+/// il più recente) avvisando l'utente del mismatch.
+pub fn detect_java_for_mc(custom_path: Option<&str>, mc_version: &str) -> Result<JavaInfo> {
+    let recommended = get_recommended_java_version(mc_version);
+
+    if let Some(p) = custom_path {
+        let info = detect_java(Some(p))?;
+        validate_java_compatibility(&info, mc_version);
+        return Ok(info);
+    }
+
+    let candidates = find_java_candidates();
+    if candidates.is_empty() {
+        anyhow::bail!(
+            "Nessun eseguibile Java trovato nel sistema! Installa un JDK (Java {} per MC {}).",
+            recommended,
+            mc_version
+        );
+    }
+
+    let mut best: Option<JavaInfo> = None;
+    for path in &candidates {
+        match check_java_executable(path) {
+            Ok(info) => {
+                if info.major_version == recommended {
+                    println!(
+                        "{}",
+                        format!(
+                            "✓ Java {} ({}) selezionato per MC {} (richiesto Java {})",
+                            info.major_version, info.version_string, mc_version, recommended
+                        )
+                        .green()
+                    );
+                    return Ok(info);
+                }
+                let best_delta = best
+                    .as_ref()
+                    .map(|b| b.major_version.abs_diff(recommended))
+                    .unwrap_or(u32::MAX);
+                let delta = info.major_version.abs_diff(recommended);
+                // Tie-break: a parità di distanza vince il major più alto.
+                let better = delta < best_delta
+                    || (delta == best_delta
+                        && best
+                            .as_ref()
+                            .map(|b| info.major_version > b.major_version)
+                            .unwrap_or(false));
+                if better {
+                    best = Some(info);
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+
+    match best {
+        Some(info) => {
+            println!(
+                "{}",
+                format!(
+                    "⚠ Nessun Java {} trovato: uso Java {} ({}) per MC {}. Installa il JDK corretto per evitare problemi.",
+                    recommended, info.major_version, info.version_string, mc_version
+                )
+                .yellow()
+                .bold()
+            );
+            Ok(info)
+        }
+        None => anyhow::bail!(
+            "Nessuna installazione valida di Java trovata tra i candidati: {:?}",
+            candidates
+        ),
+    }
 }
 
 fn find_java_candidates() -> Vec<PathBuf> {
@@ -84,7 +169,11 @@ fn find_java_candidates() -> Vec<PathBuf> {
     // 3. Common platform search paths
     #[cfg(target_os = "windows")]
     {
-        for root in &["C:\\Program Files\\Java", "C:\\Program Files\\Eclipse Adoptium", "C:\\Program Files\\Microsoft"] {
+        for root in &[
+            "C:\\Program Files\\Java",
+            "C:\\Program Files\\Eclipse Adoptium",
+            "C:\\Program Files\\Microsoft",
+        ] {
             let root_path = Path::new(root);
             if let Ok(entries) = std::fs::read_dir(root_path) {
                 for entry in entries.flatten() {
@@ -159,10 +248,16 @@ fn parse_java_version(output: &str) -> Result<(u32, String)> {
             let ver_str = ver_match.as_str();
             let major = if ver_str.starts_with("1.") {
                 let parts: Vec<&str> = ver_str.split('.').collect();
-                parts.get(1).and_then(|p| p.parse::<u32>().ok()).unwrap_or(8)
+                parts
+                    .get(1)
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .unwrap_or(8)
             } else {
                 let parts: Vec<&str> = ver_str.split('.').collect();
-                parts.first().and_then(|p| p.parse::<u32>().ok()).unwrap_or(21)
+                parts
+                    .first()
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .unwrap_or(21)
             };
             return Ok((major, ver_str.to_string()));
         }
@@ -187,7 +282,50 @@ pub fn validate_java_compatibility(java: &JavaInfo, mc_version: &str) {
             format!(
                 "✓ Rilevato Java {} ({}) compatibile con MC {}",
                 java.major_version, java.version_string, mc_version
-            ).green()
+            )
+            .green()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recommended_java_versions() {
+        assert_eq!(get_recommended_java_version("1.16.5"), 8);
+        assert_eq!(get_recommended_java_version("1.17.1"), 17);
+        assert_eq!(get_recommended_java_version("1.20.1"), 17);
+        assert_eq!(get_recommended_java_version("1.20.4"), 17);
+        assert_eq!(get_recommended_java_version("1.20.5"), 21);
+        assert_eq!(get_recommended_java_version("1.20.6"), 21);
+        assert_eq!(get_recommended_java_version("1.21.1"), 21);
+        assert_eq!(get_recommended_java_version("1.21.4"), 21);
+        // Versione malformata → default prudente
+        assert_eq!(get_recommended_java_version("banana"), 21);
+    }
+
+    #[test]
+    fn parse_java_version_strings() {
+        assert_eq!(
+            parse_java_version("openjdk version \"21.0.2\" 2024-01-16").unwrap(),
+            (21, "21.0.2".to_string())
+        );
+        assert_eq!(
+            parse_java_version("java version \"17.0.10\" 2024-01-16 LTS").unwrap(),
+            (17, "17.0.10".to_string())
+        );
+        // Vecchio schema 1.x (il suffisso _build viene ignorato, il major è corretto)
+        assert_eq!(
+            parse_java_version("java version \"1.8.0_291\"").unwrap(),
+            (8, "1.8.0".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_java_version_unknown_is_tolerated() {
+        let (major, _) = parse_java_version("output non riconoscibile").unwrap();
+        assert!(major > 0);
     }
 }

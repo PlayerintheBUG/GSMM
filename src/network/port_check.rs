@@ -1,6 +1,6 @@
-use std::time::Duration;
 use colored::*;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -18,10 +18,10 @@ pub struct ServerCheckReport {
 
 pub async fn check_local_port(port: u16) -> bool {
     let addr = format!("127.0.0.1:{}", port);
-    match timeout(Duration::from_millis(500), TcpStream::connect(&addr)).await {
-        Ok(Ok(_)) => true,
-        _ => false,
-    }
+    matches!(
+        timeout(Duration::from_millis(500), TcpStream::connect(&addr)).await,
+        Ok(Ok(_))
+    )
 }
 
 pub async fn generate_diagnostics_report(port: u16) -> ServerCheckReport {
@@ -48,30 +48,59 @@ pub async fn generate_diagnostics_report(port: u16) -> ServerCheckReport {
 }
 
 pub fn print_diagnostics_report(report: &ServerCheckReport) {
-    println!("{}", "═══════════════════════════════════════════════════════════".cyan());
-    println!("{}", "       🔍 DIAGNOSTICA CONNETTIVITÀ SERVER MINECRAFT        ".cyan().bold());
-    println!("{}", "═══════════════════════════════════════════════════════════".cyan());
+    println!(
+        "{}",
+        "═══════════════════════════════════════════════════════════".cyan()
+    );
+    println!(
+        "{}",
+        "       🔍 DIAGNOSTICA CONNETTIVITÀ SERVER MINECRAFT        "
+            .cyan()
+            .bold()
+    );
+    println!(
+        "{}",
+        "═══════════════════════════════════════════════════════════".cyan()
+    );
 
-    println!("• Porta Server: {}", report.port.to_string().yellow().bold());
+    println!(
+        "• Porta Server: {}",
+        report.port.to_string().yellow().bold()
+    );
 
     if report.is_listening_locally {
-        println!("• Stato Processo Locale: {}", "✓ ATTIVO (In ascolto sulla porta)".green().bold());
+        println!(
+            "• Stato Processo Locale: {}",
+            "✓ ATTIVO (In ascolto sulla porta)".green().bold()
+        );
     } else {
-        println!("• Stato Processo Locale: {}", "✗ NON ATTIVO (Avvia il server con 'gsmm start')".red());
+        println!(
+            "• Stato Processo Locale: {}",
+            "✗ NON ATTIVO (Avvia il server con 'gsmm start')".red()
+        );
     }
 
     if let Some(ref lan) = report.lan_address {
-        println!("• Indirizzo per la rete locale (LAN / Stessa casa): {}", lan.green().bold());
+        println!(
+            "• Indirizzo per la rete locale (LAN / Stessa casa): {}",
+            lan.green().bold()
+        );
     }
 
     if let Some(ref wan) = report.wan_address {
         println!("\n• Indirizzo PUBBLICO (Da inviare agli amici online):");
         println!("  👉 {}", wan.magenta().bold());
     } else {
-        println!("• Indirizzo PUBBLICO: {}", "Impossibile recuperare IP pubblico (Offline)".yellow());
+        println!(
+            "• Indirizzo PUBBLICO: {}",
+            "Impossibile recuperare IP pubblico (Offline)".yellow()
+        );
     }
 
     println!("\n• Stato Port Forwarding:");
     println!("  ℹ {}", report.port_forwarding_status.cyan());
-    println!("{}", "═══════════════════════════════════════════════════════════\n".cyan());
+    println!(
+        "{}",
+        "═══════════════════════════════════════════════════════════\n".cyan()
+    );
 }

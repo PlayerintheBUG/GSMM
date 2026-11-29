@@ -1,9 +1,10 @@
-use std::path::Path;
 use anyhow::{Context, Result};
+use colored::Colorize;
 use reqwest::Client;
 use serde::Deserialize;
+use std::path::Path;
 
-use super::download_file_with_progress;
+use super::{download_file_with_progress, http_client, verify_hash, ServerInstall};
 
 const MOJANG_MANIFEST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 
@@ -40,9 +41,9 @@ struct VersionDownloads {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct DownloadFile {
     pub sha1: String,
+    #[allow(dead_code)]
     pub size: u64,
     pub url: String,
 }
@@ -54,10 +55,7 @@ pub struct MojangClient {
 impl MojangClient {
     pub fn new() -> Self {
         Self {
-            client: Client::builder()
-                .user_agent("GSMM/0.1.0")
-                .build()
-                .unwrap_or_default(),
+            client: http_client(),
         }
     }
 
@@ -84,13 +82,22 @@ impl MojangClient {
         Ok(releases)
     }
 
-    pub async fn download_server(&self, version_id: &str, target_dir: &Path) -> Result<String> {
+    pub async fn download_server(
+        &self,
+        version_id: &str,
+        target_dir: &Path,
+    ) -> Result<ServerInstall> {
         let manifest = self.get_manifest().await?;
         let entry = manifest
             .versions
             .iter()
             .find(|v| v.id == version_id)
-            .with_context(|| format!("Versione Minecraft '{}' non trovata nel manifest ufficiale Mojang!", version_id))?;
+            .with_context(|| {
+                format!(
+                    "Versione Minecraft '{}' non trovata nel manifest ufficiale Mojang!",
+                    version_id
+                )
+            })?;
 
         let pkg: VersionPackage = self
             .client
@@ -101,10 +108,12 @@ impl MojangClient {
             .await
             .context("Impossibile scaricare i metadati del pacchetto della versione")?;
 
-        let server_download = pkg
-            .downloads
-            .server
-            .with_context(|| format!("Nessun download di server disponibile per la versione '{}'", version_id))?;
+        let server_download = pkg.downloads.server.with_context(|| {
+            format!(
+                "Nessun download di server disponibile per la versione '{}'",
+                version_id
+            )
+        })?;
 
         let jar_name = "server.jar";
         let target_path = target_dir.join(jar_name);
@@ -118,6 +127,10 @@ impl MojangClient {
         )
         .await?;
 
-        Ok(jar_name.to_string())
+        // Verifica integrità con l'SHA-1 fornito dal manifest Mojang
+        verify_hash(&target_path, &server_download.sha1, "sha1")?;
+        println!("{}", "✓ Verifica SHA-1 superata.".green());
+
+        Ok(ServerInstall::plain_jar(jar_name))
     }
 }

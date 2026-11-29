@@ -1,6 +1,6 @@
-use std::net::UdpSocket;
 use anyhow::{Context, Result};
 use reqwest::Client;
+use std::net::UdpSocket;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NetworkInfo {

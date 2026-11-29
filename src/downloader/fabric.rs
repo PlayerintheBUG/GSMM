@@ -1,9 +1,9 @@
-use std::path::Path;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
+use std::path::Path;
 
-use super::download_file_with_progress;
+use super::{download_file_with_progress, http_client, ServerInstall};
 
 const FABRIC_META_URL: &str = "https://meta.fabricmc.net/v2";
 
@@ -33,7 +33,7 @@ pub struct FabricClient {
 impl FabricClient {
     pub fn new() -> Self {
         Self {
-            client: Client::builder().user_agent("GSMM/0.1.0").build().unwrap_or_default(),
+            client: http_client(),
         }
     }
 
@@ -49,7 +49,11 @@ impl FabricClient {
             .await
             .context("Impossibile recuperare versioni Minecraft da Fabric Meta")?;
 
-        let versions = list.into_iter().filter(|v| v.stable).map(|v| v.version).collect();
+        let versions = list
+            .into_iter()
+            .filter(|v| v.stable)
+            .map(|v| v.version)
+            .collect();
         Ok(versions)
     }
 
@@ -93,7 +97,11 @@ impl FabricClient {
         Ok(latest.version.clone())
     }
 
-    pub async fn download_server(&self, mc_version: &str, target_dir: &Path) -> Result<String> {
+    pub async fn download_server(
+        &self,
+        mc_version: &str,
+        target_dir: &Path,
+    ) -> Result<ServerInstall> {
         let loader_version = self.get_latest_loader_version().await?;
         let installer_version = self.get_latest_installer_version().await?;
 
@@ -105,7 +113,10 @@ impl FabricClient {
         let jar_name = "server.jar";
         let target_path = target_dir.join(jar_name);
 
-        println!("Scaricamento Fabric Server {} (Loader {}, Installer {})...", mc_version, loader_version, installer_version);
+        println!(
+            "Scaricamento Fabric Server {} (Loader {}, Installer {})...",
+            mc_version, loader_version, installer_version
+        );
         download_file_with_progress(
             &self.client,
             &download_url,
@@ -114,6 +125,6 @@ impl FabricClient {
         )
         .await?;
 
-        Ok(jar_name.to_string())
+        Ok(ServerInstall::plain_jar(jar_name))
     }
 }

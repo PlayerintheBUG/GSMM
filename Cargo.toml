@@ -1,6 +1,6 @@
 [package]
 name = "gsmm"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 description = "Lightweight Minecraft Server Manager (CLI & Web UI) with Modrinth integration"
 authors = ["Mattia"]
@@ -16,8 +16,6 @@ indicatif = { version = "0.17", features = ["tokio"] }
 colored = "2.1"
 futures-util = "0.3"
 axum = { version = "0.7", features = ["ws"] }
-tower = { version = "0.4", features = ["util"] }
-tower-http = { version = "0.5", features = ["cors", "fs"] }
 rust-embed = { version = "8.5", features = ["interpolate-folder-path"] }
 mime_guess = "2.0"
 open = "5.3"
@@ -27,6 +25,15 @@ flate2 = "1.0"
 tar = "0.4"
 dirs = "5.0"
 uuid = { version = "1.10", features = ["v4"] }
+sha1 = "0.10"
+sha2 = "0.10"
+
+# Fallback di metriche (CPU/RAM) e gestione processi per piattaforme non-Linux
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.24"
 
 [profile.release]
 lto = "fat"
