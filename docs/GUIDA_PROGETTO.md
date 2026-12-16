@@ -83,7 +83,7 @@ scritto in Rust, distribuito come **unico binario autonomo** (~10 MB) che includ
    │              downloader/                     │
    │  mod.rs     http_client, hash, download      │
    │  mojang     Vanilla (piston-meta)            │
-   │  papermc    Paper (Fill v3 → fallback v2)    │
+   │  papermc    Paper (Fill v3, build STABLE)    │
    │  purpur     Purpur (api.purpurmc.org/v2)     │
    │  fabric     Fabric (meta.fabricmc.net)       │
    │  forge      Forge (promotions + maven)       │
@@ -166,7 +166,7 @@ Dichiarazione declarativa di tutti i comandi con derive clap (`Commands` enum, `
 Punti notevoli:
 - `Start { --ram, --daemon (-D) }` — `-D` maiuscola perché `-d` è già occupato dal
   `--dir` globale (un conflitto qui farebbe panico clap a runtime).
-- `Web { --port, --host (-H, default 0.0.0.0), --no-open }` — `mod.rs:98-110`.
+- `Web { --port, --host (-H, default 127.0.0.1), --no-open }` — `mod.rs:98-110`.
 - `Backup` è un subcommand (`Create/List/Restore`) mentre gli altri comandi sono piatti.
 
 #### `src/cli/commands.rs` — il dispatcher
@@ -175,8 +175,9 @@ Punti notevoli:
 - `stop_server_cli` (`commands.rs:427`): **arresto cross-processo**. Legge il lock file,
   valida che il PID sia vivo (`process_alive`) **e che sia davvero una JVM**
   (`pid_is_java` — difesa dal PID recycling: un PID riassegnato a un altro programma
-  non viene mai SIGTERMato), invia SIGTERM (`kill` su Unix, `taskkill /F`
-  su Windows) e attende fino a 30 s la morte del processo, poi rimuove il lock.
+  non viene mai SIGTERMato), poi chiama `process::stop_external`: `stop` via RCON se
+  attivo, altrimenti SIGTERM su Unix; su Windows senza RCON serve `--force`
+  (`taskkill /F`, senza salvataggio). Attende `stop_timeout_secs`, poi rimuove il lock.
 - `upgrade_server_core` (`commands.rs:628`): il flusso di aggiornamento condiviso tra CLI
   e Web UI (dettagli in [Flussi](#5-flussi-end-to-end)).
 - `handle_console_input` (`commands.rs:721`): parser dei comandi prefissati `!` o `gsmm `
@@ -275,7 +276,8 @@ configurato (`memory_percent`), utile alla Web UI per la barra di occupazione.
 
 ```text
 send_command("stop") → la JVM salva il mondo e esce
-poll ogni 500ms per max 15s
+attesa fino a stop_timeout_secs (default 90 s, da .gsmm.json)
+se ancora vivo → SIGTERM (Unix, shutdown hook) + 15 s
 se ancora vivo → kill() forzata + rimozione lock
 ```
 
@@ -411,7 +413,7 @@ non può scrivere fuori dalla dir server.
 | Client | File | API | Note di logica |
 |---|---|---|---|
 | **Mojang** (Vanilla) | `mojang.rs` | `piston-meta.mojang.com` | Manifest → URL versione → scarica server.jar con **SHA-1** dal manifesto |
-| **Paper** | `papermc.rs:9-10` | **Fill v3** (`fill.papermc.io/v3`) con **fallback v2** | La v2 è in dismissione: si prova v3 (struttura `downloads["server:default"]`, checksum sha256), e su errore si riprova con il percorso legacy v2 |
+| **Paper** | `papermc.rs` | **Fill v3** (`fill.papermc.io/v3`) | Elenco build, scelta dell'ultima STABLE, checksum sha256. La v2 è dismessa |
 | **Purpur** | `purpur.rs` | `api.purpurmc.org/v2` | Client dedicato perché la Fill API **non ospita Purpur**; scarica l'ultima build della versione MC |
 | **Fabric** | `fabric.rs` | `meta.fabricmc.net` + installer | Compose URL del launcher jar (versione gioco + loader + installer); jar unico, niente installer |
 | **Forge** | `forge.rs` | `promotions_slim.json` + `maven.minecraftforge.net` | Vedi sotto |
@@ -577,14 +579,15 @@ Entrambi passano da `ServerManager::start()` → stesso lock, stesso sampler, st
 3. SIGTERM al processo GSMM daemon      → run_supervisor riceve il segnale → stop() graceful
 ```
 In tutti i casi il mondo viene salvato dalla JVM stessa: GSMM non killa mai per primo
-senza aver dato 15 s di grazia.
+senza aver dato `stop_timeout_secs` (default 90 s) di grazia e un SIGTERM.
 
 ### 5.4 `gsmm web` — sessione di controllo
 
 ```text
 start_web_server (server.rs:344)
-→ token UUID stampato a terminale (monouso, cambia a ogni avvio)
-→ warning esplicito se bind non-locale (--host 0.0.0.0)
+→ token UUID stampato a terminale (valido finché il processo resta attivo)
+→ bind di default 127.0.0.1; warning esplicito se bind non-locale (--host 0.0.0.0)
+→ Ctrl+C/SIGTERM: graceful shutdown che arresta i server avviati dalla Web UI
 → browser opzionale; axum::serve con ConnectInfo (serve l'IP per la sessione)
 → login → middleware su ogni /api/* → WS console → operazioni
 ```
@@ -638,10 +641,16 @@ condiviso. Con poll 500 ms è sufficiente per un supervisore di server Minecraft
 (delta di tick / tempo trascorso). Su Windows/macOS sysinfo, ma **solo lì** (feature
 condizionale in Cargo.toml) per non appesantire la build Linux tipica.
 
-**Perché Fill v3 con fallback v2 per Paper?**
-L'endpoint v2 è deprecato ma ancora raggiungibile; la v3 cambia forma dei dati
-(`downloads["server:default"]`, channel come oggetto). Prova v3 → su errore v2:
-robusto durante la transizione, senza dipendere da un solo endpoint.
+**Perché solo Fill v3 per Paper?**
+L'API v2 (`api.papermc.io/v2`) è stata dismessa e risponde `"error":"sunset"`.
+GSMM legge l'elenco delle build di Fill v3 e sceglie la più recente con canale
+STABLE (ripiega sulla più recente, con avviso, se non ce ne sono). Fill richiede
+uno User-Agent con un contatto: `GSMM/<versione> (+https://github.com/PlayerintheBUG/GSMM)`.
+
+**Perché il nuovo modulo `mcversion`?**
+Da 26.1 Mojang numera le versioni ANNO.DROP[.PATCH] e richiede Java 25. Tutto il
+codice che leggeva "1.X.Y" (Java consigliato, ramo NeoForge, downgrade) passa da
+`McVersion::parse`, che capisce entrambi gli schemi e li ordina correttamente.
 
 **Perché il file `@args` per Forge/NeoForge?**
 Non è una scelta di GSMM: è il launcher moderno. L'installer non produce un jar

@@ -29,25 +29,7 @@ pub async fn create_world_backup(
 ) -> Result<PathBuf> {
     let _guard = BACKUP_RESTORE_LOCK.lock().await;
 
-    let running = if let Some(mgr) = manager {
-        let r = mgr.is_running().await;
-        if r {
-            println!(
-                "{}",
-                "• Server attivo: save-off + save-all flush per un backup consistente...".cyan()
-            );
-            // save-off impedisce l'autosave durante la lettura dei chunk; il flush
-            // forza la scrittura su disco di tutto ciò che è in memoria.
-            let _ = mgr.send_command("save-off").await;
-            let _ = mgr.send_command("save-all flush").await;
-            // Tempo per il flush: il comando è asincrono lato Minecraft
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        }
-        r
-    } else {
-        false
-    };
-
+    let save = prepare_consistent_save(server_dir, manager).await;
     // La compressione tar.gz è CPU/IO bound: eseguita fuori dal runtime async
     let dir = server_dir.to_path_buf();
     let result = tokio::task::spawn_blocking(move || create_world_backup_blocking(&dir))
@@ -55,10 +37,16 @@ pub async fn create_world_backup(
         .with_context(|| "Task di backup terminato in modo anomalo");
 
     // Riattiva l'autosave anche se il backup è fallito
-    if running {
-        if let Some(mgr) = manager {
-            let _ = mgr.send_command("save-on").await;
+    match save {
+        SaveMode::Local => {
+            if let Some(mgr) = manager {
+                let _ = mgr.send_command("save-on").await;
+            }
         }
+        SaveMode::Rcon => {
+            let _ = crate::core::rcon::exec(server_dir, "save-on").await;
+        }
+        SaveMode::None => {}
     }
 
     let (backup_path, backups_dir) = result??;
@@ -66,6 +54,149 @@ pub async fn create_world_backup(
     prune_old_backups(&backups_dir, keep)?;
 
     Ok(backup_path)
+}
+
+/// Come è stato messo in pausa l'autosave (per riattivarlo dopo).
+enum SaveMode {
+    /// Server gestito da questo processo: comandi su stdin.
+    Local,
+    /// Server gestito da un altro processo GSMM: comandi via RCON.
+    Rcon,
+    /// Server fermo, oppure in esecuzione senza modo di comandarlo.
+    None,
+}
+
+/// Timeout di attesa del salvataggio ("Saved the game").
+const SAVE_WAIT_SECS: u64 = 60;
+
+/// `save-off` + `save-all flush` e attesa che il salvataggio sia finito,
+/// così l'archivio non contiene region file scritti a metà.
+async fn prepare_consistent_save(server_dir: &Path, manager: Option<&ServerManager>) -> SaveMode {
+    if let Some(mgr) = manager {
+        if mgr.is_running().await {
+            println!(
+                "{}",
+                "• Server attivo: save-off + save-all flush per un backup consistente...".cyan()
+            );
+            // Iscrizione ai log PRIMA del comando, per non perdere la conferma
+            let mut rx = mgr.subscribe_logs();
+            let _ = mgr.send_command("save-off").await;
+            let _ = mgr.send_command("save-all flush").await;
+            let waited =
+                tokio::time::timeout(std::time::Duration::from_secs(SAVE_WAIT_SECS), async {
+                    loop {
+                        match rx.recv().await {
+                            Ok(line) if line.contains("Saved the game") => break,
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .await;
+            if waited.is_err() {
+                println!(
+                    "{}",
+                    "⚠ Conferma del salvataggio non ricevuta entro 60s: procedo comunque.".yellow()
+                );
+            }
+            return SaveMode::Local;
+        }
+    }
+
+    if crate::core::process::running_java_pid(server_dir).is_some() {
+        if crate::core::rcon::RconSettings::from_server_dir(server_dir).is_some() {
+            println!(
+                "{}",
+                "• Server attivo in un altro processo: save-off + save-all flush via RCON..."
+                    .cyan()
+            );
+            // Via RCON il comando risponde solo a salvataggio completato
+            let off = crate::core::rcon::exec(server_dir, "save-off").await;
+            let flush = crate::core::rcon::exec(server_dir, "save-all flush").await;
+            if off.is_ok() && flush.is_ok() {
+                return SaveMode::Rcon;
+            }
+            println!(
+                "{}",
+                "⚠ RCON non risponde: il backup potrebbe non essere consistente.".yellow()
+            );
+        } else {
+            println!(
+                "{}",
+                "⚠ Il server è acceso in un altro processo e RCON non è attivo: il backup potrebbe contenere dati non salvati. Usa 'gsmm rcon enable' o fai il backup dalla console del server.".yellow()
+            );
+        }
+    }
+    SaveMode::None
+}
+
+/// Cartelle e file da includere nel backup.
+fn backup_entries(server_dir: &Path) -> (Vec<String>, Vec<&'static str>) {
+    let level = crate::core::config::level_name(server_dir);
+    let mut dirs = vec![
+        level.clone(),
+        // Bukkit/Paper fino a 1.21.x: dimensioni in cartelle separate
+        // (da Paper 26.1 stanno in <level>/dimensions/).
+        format!("{}_nether", level),
+        format!("{}_the_end", level),
+        // Configurazioni di plugin e mod (i jar delle mod si riscaricano)
+        "plugins".to_string(),
+        "config".to_string(),
+    ];
+    dirs.dedup();
+    let files = vec![
+        "server.properties",
+        CONFIG_FILE_NAME,
+        "whitelist.json",
+        "ops.json",
+        "banned-players.json",
+        "banned-ips.json",
+        "bukkit.yml",
+        "spigot.yml",
+        "paper-global.yml",
+    ];
+    (dirs, files)
+}
+
+/// File da NON archiviare: il lock della sessione (bloccato dalla JVM su
+/// Windows: leggerlo farebbe fallire il backup) e le cache rigenerabili.
+fn skip_in_backup(rel: &Path) -> bool {
+    rel.components().any(|c| {
+        let n = c.as_os_str().to_string_lossy();
+        n == "session.lock" || n == ".paper-remapped" || n == "libraries" || n == "cache"
+    })
+}
+
+/// Aggiunge ricorsivamente `dir` all'archivio con nome `name`, saltando i
+/// file esclusi e i symlink (che in un restore sarebbero comunque scartati).
+fn append_dir_filtered<W: std::io::Write>(
+    tar: &mut Builder<W>,
+    base: &Path,
+    name: &str,
+) -> Result<()> {
+    let root = base.join(name);
+    let mut stack = vec![root.clone()];
+    while let Some(current) = stack.pop() {
+        let rel = current.strip_prefix(base).unwrap_or(&current).to_path_buf();
+        if skip_in_backup(&rel) {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(&current)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            tar.append_dir(&rel, &current)
+                .with_context(|| format!("Errore archiviando '{}'", current.display()))?;
+            for entry in std::fs::read_dir(&current)?.flatten() {
+                stack.push(entry.path());
+            }
+        } else if meta.is_file() {
+            tar.append_path_with_name(&current, &rel)
+                .with_context(|| format!("Errore archiviando '{}'", current.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn create_world_backup_blocking(server_dir: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -93,27 +224,30 @@ fn create_world_backup_blocking(server_dir: &Path) -> Result<(PathBuf, PathBuf)>
         let enc = GzEncoder::new(tar_gz, Compression::default());
         let mut tar = Builder::new(enc);
 
-        // Cartelle mondo standard di Minecraft
-        for folder_name in &["world", "world_nether", "world_the_end"] {
+        let (dirs, files) = backup_entries(server_dir);
+        let mut found_world = false;
+        for (i, folder_name) in dirs.iter().enumerate() {
             let folder_path = server_dir.join(folder_name);
-            if folder_path.exists() && folder_path.is_dir() {
-                tar.append_dir_all(folder_name, &folder_path)
-                    .with_context(|| {
-                        format!(
-                            "Errore durante l'archiviazione di '{}'",
-                            folder_path.display()
-                        )
-                    })?;
+            if folder_path.is_dir() {
+                if i == 0 {
+                    found_world = true;
+                }
+                append_dir_filtered(&mut tar, server_dir, folder_name)?;
             }
         }
+        if !found_world {
+            anyhow::bail!(
+                "Cartella del mondo '{}' non trovata in {}: niente da salvare.",
+                dirs[0],
+                server_dir.display()
+            );
+        }
 
-        // Anche configurazioni chiave
-        for file_name in &["server.properties", CONFIG_FILE_NAME] {
+        for file_name in files {
             let file_path = server_dir.join(file_name);
-            if file_path.exists() && file_path.is_file() {
-                if let Ok(mut f) = std::fs::File::open(&file_path) {
-                    let _ = tar.append_file(file_name, &mut f);
-                }
+            if file_path.is_file() {
+                tar.append_path_with_name(&file_path, file_name)
+                    .with_context(|| format!("Errore archiviando '{}'", file_path.display()))?;
             }
         }
 
@@ -249,24 +383,12 @@ pub async fn restore_world_backup(
         }
     }
 
-    // Guardia anti-doppio-avvio: non ripristinare con il server acceso
-    let lock_path = server_dir.join(crate::core::process::LOCK_FILE_NAME);
-    if lock_path.exists() {
-        let content = tokio::fs::read_to_string(&lock_path)
-            .await
-            .unwrap_or_default();
-        if let Some(pid) = content
-            .split_whitespace()
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            if pid != std::process::id()
-                && crate::core::metrics::process_alive(pid)
-                && crate::core::metrics::pid_is_java(pid)
-            {
-                anyhow::bail!("Il server risulta in esecuzione (PID {}). Arrestalo prima di ripristinare un backup.", pid);
-            }
-        }
+    // Non ripristinare con il server acceso (in qualunque processo GSMM)
+    if let Some(pid) = crate::core::process::running_java_pid(server_dir) {
+        anyhow::bail!(
+            "Il server risulta in esecuzione (PID {}). Arrestalo prima di ripristinare un backup.",
+            pid
+        );
     }
 
     println!("Ripristino di '{}' in corso...", resolved.display());
@@ -280,7 +402,86 @@ pub async fn restore_world_backup(
     Ok(())
 }
 
+/// Nomi di primo livello (cartelle e file) contenuti nell'archivio.
+fn archive_top_level(backup_file: &Path) -> Result<std::collections::BTreeSet<String>> {
+    let file = std::fs::File::open(backup_file)
+        .with_context(|| format!("Impossibile aprire '{}'", backup_file.display()))?;
+    let mut archive = Archive::new(GzDecoder::new(file));
+    let mut out = std::collections::BTreeSet::new();
+    for entry in archive.entries().context("Lettura archivio fallita")? {
+        let entry = entry.context("Lettura entry fallita")?;
+        let path = entry.path()?.to_path_buf();
+        if !is_safe_entry(&path) {
+            continue;
+        }
+        if let Some(Component::Normal(first)) = path
+            .components()
+            .find(|c| matches!(c, Component::Normal(_)))
+        {
+            out.insert(first.to_string_lossy().to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Ripristino "a scambio": ciò che l'archivio sostituisce viene prima spostato
+/// da parte, poi si estrae. Prima l'estrazione avveniva SOPRA il mondo
+/// esistente: i region file creati dopo il backup restavano e il mondo
+/// diventava un misto di vecchio e nuovo. In caso di errore si torna indietro.
 fn restore_blocking(server_dir: &Path, backup_file: &Path) -> Result<()> {
+    let top = archive_top_level(backup_file)?;
+    if top.is_empty() {
+        anyhow::bail!("L'archivio non contiene file ripristinabili.");
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for name in &top {
+        let current = server_dir.join(name);
+        if current.exists() {
+            let aside = server_dir.join(format!(".gsmm-restore-{}-{}", stamp, name));
+            std::fs::rename(&current, &aside).with_context(|| {
+                format!(
+                    "Impossibile spostare '{}' prima del ripristino",
+                    current.display()
+                )
+            })?;
+            moved.push((current, aside));
+        }
+    }
+
+    match extract_archive(server_dir, backup_file) {
+        Ok(()) => {
+            for (_, aside) in moved {
+                let _ = if aside.is_dir() {
+                    std::fs::remove_dir_all(&aside)
+                } else {
+                    std::fs::remove_file(&aside)
+                };
+            }
+            Ok(())
+        }
+        Err(e) => {
+            // Rollback: rimuovi l'estrazione parziale e rimetti i file originali
+            for name in &top {
+                let partial = server_dir.join(name);
+                if partial.is_dir() {
+                    let _ = std::fs::remove_dir_all(&partial);
+                } else if partial.exists() {
+                    let _ = std::fs::remove_file(&partial);
+                }
+            }
+            for (original, aside) in moved {
+                let _ = std::fs::rename(&aside, &original);
+            }
+            Err(e.context("Ripristino fallito: i file originali sono stati rimessi al loro posto"))
+        }
+    }
+}
+
+fn extract_archive(server_dir: &Path, backup_file: &Path) -> Result<()> {
     let file = std::fs::File::open(backup_file)
         .with_context(|| format!("Impossibile aprire '{}'", backup_file.display()))?;
     let gz = GzDecoder::new(file);
@@ -304,8 +505,7 @@ fn restore_blocking(server_dir: &Path, backup_file: &Path) -> Result<()> {
 
         // Tar-slip: scarta symlink e hardlink. `Entry::unpack` NON valida il
         // target dei link: un symlink creato dentro world/ potrebbe puntare
-        // fuori dalla directory server e far scrivere le entry successive
-        // (o un futuro autosave) in un percorso arbitrario.
+        // fuori dalla directory server.
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             println!(
@@ -319,7 +519,7 @@ fn restore_blocking(server_dir: &Path, backup_file: &Path) -> Result<()> {
             continue;
         }
 
-        // unpack_in valida ULTIMIVAMENTE che il path resti dentro server_dir
+        // unpack_in verifica che il path resti dentro server_dir
         // (difesa in profondità oltre a is_safe_entry).
         entry
             .unpack_in(server_dir)
@@ -379,6 +579,63 @@ mod tests {
             "server-port=25565\n"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restore_removes_files_created_after_backup() {
+        let dir = temp_server_dir();
+        let backup = create_world_backup_blocking(&dir).unwrap().0;
+        // Chunk generato DOPO il backup: dopo il ripristino non deve esserci
+        std::fs::write(dir.join("world/region/r.9.9.mca"), b"nuovo").unwrap();
+        std::fs::write(dir.join("world/region/r.0.0.mca"), b"modificato").unwrap();
+        restore_blocking(&dir, &backup).unwrap();
+        assert!(!dir.join("world/region/r.9.9.mca").exists());
+        assert_eq!(
+            std::fs::read(dir.join("world/region/r.0.0.mca")).unwrap(),
+            b"chunkdata"
+        );
+        // Nessuna cartella temporanea rimasta
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".gsmm-restore"))
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn backup_uses_level_name_and_skips_session_lock() {
+        let dir = std::env::temp_dir().join(format!("gsmm-test-bk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("survival/region")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins/Essentials")).unwrap();
+        std::fs::write(dir.join("survival/region/r.0.0.mca"), b"x").unwrap();
+        std::fs::write(dir.join("survival/session.lock"), b"lock").unwrap();
+        std::fs::write(dir.join("plugins/Essentials/config.yml"), b"a: 1").unwrap();
+        std::fs::write(dir.join("server.properties"), "level-name=survival\n").unwrap();
+        std::fs::write(dir.join("ops.json"), "[]").unwrap();
+        let backup = create_world_backup_blocking(&dir).unwrap().0;
+        let top = archive_top_level(&backup).unwrap();
+        assert!(top.contains("survival"));
+        assert!(top.contains("plugins"));
+        assert!(top.contains("ops.json"));
+        let file = std::fs::File::open(&backup).unwrap();
+        let mut ar = Archive::new(GzDecoder::new(file));
+        let names: Vec<String> = ar
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with("session.lock")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn backup_without_world_fails() {
+        let dir = std::env::temp_dir().join(format!("gsmm-test-bk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(create_world_backup_blocking(&dir).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 

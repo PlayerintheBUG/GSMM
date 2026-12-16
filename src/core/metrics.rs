@@ -42,7 +42,9 @@ pub struct ProcessMetrics {
     pub cpu_percent: f32,
 }
 
+/// Campione per il calcolo della CPU % su Linux (altrove la calcola sysinfo).
 #[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct CpuSample {
     pub timestamp: std::time::Instant,
     pub total_ticks: u64,

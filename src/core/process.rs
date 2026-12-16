@@ -87,7 +87,15 @@ pub struct ServerManager {
     /// Serializza l'intera sequenza check→spawn→registrazione di `start()`,
     /// così due chiamate concorrenti non spawnano due JVM.
     start_mutex: Arc<Mutex<()>>,
+    /// Ultime righe di log, inviate a chi apre la console dopo l'avvio
+    /// (altrimenti la console Web partiva vuota).
+    backlog: Arc<std::sync::Mutex<VecDeque<String>>>,
+    /// Secondi concessi al server per uscire dopo `stop` (da .gsmm.json).
+    stop_timeout_secs: Arc<std::sync::atomic::AtomicU64>,
 }
+
+/// Righe di log conservate per lo scrollback della console.
+pub const LOG_BACKLOG_CAP: usize = 500;
 
 impl ServerManager {
     pub fn new() -> Self {
@@ -98,7 +106,34 @@ impl ServerManager {
             history: Arc::new(RwLock::new(VecDeque::new())),
             last_exit: Arc::new(RwLock::new(None)),
             start_mutex: Arc::new(Mutex::new(())),
+            backlog: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            stop_timeout_secs: Arc::new(std::sync::atomic::AtomicU64::new(
+                crate::core::config::DEFAULT_STOP_TIMEOUT_SECS,
+            )),
         }
+    }
+
+    /// Copia delle ultime righe di log (per lo scrollback della console).
+    pub fn log_backlog(&self) -> Vec<String> {
+        self.backlog
+            .lock()
+            .map(|b| b.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Pubblica una riga sia sul broadcast sia nello scrollback.
+    fn publish_line(
+        sender: &broadcast::Sender<String>,
+        backlog: &std::sync::Mutex<VecDeque<String>>,
+        line: String,
+    ) {
+        if let Ok(mut b) = backlog.lock() {
+            b.push_back(line.clone());
+            while b.len() > LOG_BACKLOG_CAP {
+                b.pop_front();
+            }
+        }
+        let _ = sender.send(line);
     }
 
     pub async fn last_exit_code(&self) -> Option<i32> {
@@ -322,19 +357,29 @@ impl ServerManager {
             .context("Impossibile catturare stderr")?;
         let stdin = child.stdin.take();
 
+        self.stop_timeout_secs.store(
+            config.stop_timeout_secs.max(10),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if let Ok(mut b) = self.backlog.lock() {
+            b.clear();
+        }
+
         let sender_out = self.log_sender.clone();
+        let backlog_out = self.backlog.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let _ = sender_out.send(line);
+                Self::publish_line(&sender_out, &backlog_out, line);
             }
         });
 
         let sender_err = self.log_sender.clone();
+        let backlog_err = self.backlog.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let _ = sender_err.send(format!("[STDERR] {}", line));
+                Self::publish_line(&sender_err, &backlog_err, format!("[STDERR] {}", line));
             }
         });
 
@@ -488,14 +533,21 @@ impl ServerManager {
                     .await
                     .context("Impossibile inviare il comando allo stdin del server")?;
                 stdin.flush().await.context("Flush stdin fallito")?;
-                let _ = self.log_sender.send(format!("> {}", cmd_text.trim()));
+                Self::publish_line(
+                    &self.log_sender,
+                    &self.backlog,
+                    format!("> {}", cmd_text.trim()),
+                );
                 return Ok(());
             }
         }
         anyhow::bail!("Il server non è in esecuzione!");
     }
 
-    /// Arresto graceful: invia 'stop' e ATTENDE l'uscita (max 15s, poi kill).
+    /// Arresto graceful: invia `stop` e attende l'uscita per `stop_timeout_secs`
+    /// (default 90 s, i mondi grandi impiegano a salvare). Se il server non esce:
+    /// SIGTERM (la JVM esegue gli shutdown hook e salva), poi altri 15 s e
+    /// solo allora il kill forzato.
     pub async fn stop(&self) -> Result<()> {
         if !self.is_running().await {
             anyhow::bail!("Il server non è in esecuzione!");
@@ -503,14 +555,38 @@ impl ServerManager {
 
         let _ = self.send_command("stop").await;
 
-        for _ in 0..30 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if !self.is_running().await {
-                return Ok(());
+        let timeout = self
+            .stop_timeout_secs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if self.wait_exit_for(Duration::from_secs(timeout)).await {
+            return Ok(());
+        }
+
+        #[cfg(unix)]
+        {
+            let pid = self.inner.lock().await.as_ref().and_then(|s| s.child.id());
+            if let Some(pid) = pid {
+                println!(
+                    "{}",
+                    format!(
+                        "⚠ Il server non è uscito entro {}s: invio SIGTERM (PID {})...",
+                        timeout, pid
+                    )
+                    .yellow()
+                );
+                send_sigterm(pid);
+                if self.wait_exit_for(Duration::from_secs(15)).await {
+                    return Ok(());
+                }
             }
         }
 
-        // Ancora vivo dopo 15s: kill forzata
+        // Ancora vivo: kill forzata
+        println!(
+            "{}",
+            "✗ Il server non risponde: terminazione forzata (possibile perdita degli ultimi dati)."
+                .red()
+        );
         let mut lock = self.inner.lock().await;
         if let Some(server) = lock.as_mut() {
             let dir = server.dir.clone();
@@ -520,6 +596,13 @@ impl ServerManager {
         *lock = None;
 
         Ok(())
+    }
+
+    /// Attende l'uscita del processo fino al timeout; true se è uscito.
+    async fn wait_exit_for(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.wait_exit())
+            .await
+            .is_ok()
     }
 
     /// Console attaccata interattiva (gsmm start).
@@ -554,13 +637,23 @@ impl ServerManager {
 
         // Task che stampa i log sul terminale
         tokio::spawn(async move {
-            while let Ok(line) = log_rx.recv().await {
-                if line.starts_with("> ") || line.contains("WARN") {
-                    println!("{}", line.yellow());
-                } else if line.contains("ERROR") || line.contains("[STDERR]") {
-                    println!("{}", line.red());
-                } else {
-                    println!("{}", line);
+            loop {
+                match log_rx.recv().await {
+                    Ok(line) => {
+                        if line.starts_with("> ") || line.contains("WARN") {
+                            println!("{}", line.yellow());
+                        } else if line.contains("ERROR") || line.contains("[STDERR]") {
+                            println!("{}", line.red());
+                        } else {
+                            println!("{}", line);
+                        }
+                    }
+                    // Picco di log (es. avvio Forge): righe perse, ma la console
+                    // deve continuare a stampare invece di fermarsi per sempre.
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        println!("{}", format!("⚠ {} righe di log saltate", n).bright_black());
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -667,8 +760,14 @@ impl ServerManager {
 
         let mut log_rx = self.subscribe_logs();
         tokio::spawn(async move {
-            while let Ok(line) = log_rx.recv().await {
-                println!("{}", line);
+            loop {
+                match log_rx.recv().await {
+                    Ok(line) => println!("{}", line),
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        println!("⚠ {} righe di log saltate", n);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
 
@@ -779,6 +878,108 @@ impl ServerManager {
             }
         }
     }
+}
+
+/// Invia SIGTERM a un PID (la JVM esegue gli shutdown hook e salva il mondo).
+#[cfg(unix)]
+pub fn send_sigterm(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status();
+}
+
+/// PID scritto nel lock file della directory, se presente e leggibile.
+pub fn read_lock_pid(dir: &Path) -> Option<u32> {
+    std::fs::read_to_string(dir.join(LOCK_FILE_NAME))
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// PID della JVM se nella directory gira un server (gestito da QUALSIASI
+/// processo GSMM): lock presente, PID vivo e processo Java.
+pub fn running_java_pid(dir: &Path) -> Option<u32> {
+    let pid = read_lock_pid(dir)?;
+    (crate::core::metrics::process_alive(pid) && crate::core::metrics::pid_is_java(pid))
+        .then_some(pid)
+}
+
+/// Arresta un server avviato da un altro processo GSMM (daemon, servizio,
+/// altra sessione). Ordine dei tentativi:
+/// 1. RCON `stop` se attivo in server.properties (funziona ovunque, Windows compreso);
+/// 2. SIGTERM su Unix (shutdown hook della JVM = salvataggio);
+/// 3. su Windows senza RCON, solo con `force` (`taskkill /F`, NESSUN salvataggio).
+pub async fn stop_external(dir: &Path, timeout_secs: u64, force: bool) -> Result<()> {
+    let lock_path = dir.join(LOCK_FILE_NAME);
+    let pid = match read_lock_pid(dir) {
+        Some(p) => p,
+        None => anyhow::bail!(
+            "Nessun server GSMM risulta avviato in questa directory (lock file assente o illeggibile)."
+        ),
+    };
+    if !crate::core::metrics::process_alive(pid) || !crate::core::metrics::pid_is_java(pid) {
+        let _ = tokio::fs::remove_file(&lock_path).await;
+        anyhow::bail!(
+            "Lock obsoleto: il PID {} non è un server Java attivo (lock rimosso).",
+            pid
+        );
+    }
+
+    let mut sent = false;
+    if crate::core::rcon::RconSettings::from_server_dir(dir).is_some() {
+        match crate::core::rcon::exec(dir, "stop").await {
+            Ok(_) => {
+                println!("Comando 'stop' inviato via RCON (PID {}).", pid);
+                sent = true;
+            }
+            Err(e) => println!(
+                "{}",
+                format!("⚠ RCON non disponibile ({}): provo un altro metodo...", e).yellow()
+            ),
+        }
+    }
+
+    if !sent {
+        #[cfg(unix)]
+        {
+            println!("Invio SIGTERM al server (PID {})...", pid);
+            send_sigterm(pid);
+        }
+        #[cfg(windows)]
+        {
+            if !force {
+                anyhow::bail!(
+                    "Su Windows serve RCON per un arresto con salvataggio. Esegui 'gsmm rcon enable' e riavvia il server, oppure usa 'gsmm stop --force' (chiusura forzata SENZA salvataggio)."
+                );
+            }
+            println!(
+                "{}",
+                "⚠ Chiusura forzata (taskkill /F): le modifiche non salvate andranno perse.".red()
+            );
+            let _ = tokio::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .status()
+                .await;
+        }
+    }
+    let _ = force;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(10));
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if !crate::core::metrics::process_alive(pid) {
+            let _ = tokio::fs::remove_file(&lock_path).await;
+            return Ok(());
+        }
+    }
+    anyhow::bail!(
+        "Il server non si è arrestato entro {} secondi: verifica manualmente il PID {}.",
+        timeout_secs,
+        pid
+    )
 }
 
 /// Attende SIGTERM o SIGINT (ctrl+c).

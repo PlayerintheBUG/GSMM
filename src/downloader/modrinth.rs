@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use super::{download_file_with_progress, http_client};
+use super::{download_file_with_progress, http_client, verify_hash};
+use crate::core::config::LoaderType;
 
 const MODRINTH_API_URL: &str = "https://api.modrinth.com/v2";
 
@@ -44,6 +45,9 @@ pub struct ModrinthFile {
     pub filename: String,
     pub primary: bool,
     pub size: u64,
+    /// Hash del file: Modrinth fornisce sempre `sha1` e `sha512`.
+    #[serde(default)]
+    pub hashes: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +67,45 @@ pub struct ModrinthProject {
     pub server_side: String,
     #[serde(default)]
     pub project_type: String,
+}
+
+/// Dove e per cosa installare: versione MC, loader Modrinth compatibili e
+/// cartella di destinazione (`mods/` o `plugins/`).
+#[derive(Debug, Clone)]
+pub struct InstallTarget {
+    pub mc_version: String,
+    pub loaders: Vec<String>,
+    pub project_type: String,
+    pub dir: PathBuf,
+}
+
+impl InstallTarget {
+    /// Target per il server nella directory data. Errore per Vanilla, che non
+    /// carica né mod né plugin.
+    pub fn for_server(server_dir: &Path, mc_version: &str, loader: &LoaderType) -> Result<Self> {
+        let sub = loader.content_dir().with_context(|| {
+            "Il server Vanilla non supporta mod né plugin: passa a Fabric/NeoForge/Forge (mod) o Paper/Purpur (plugin) con 'gsmm upgrade'."
+        })?;
+        Ok(Self {
+            mc_version: mc_version.to_string(),
+            loaders: loader
+                .modrinth_loaders()
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            project_type: loader.modrinth_project_type().to_string(),
+            dir: server_dir.join(sub),
+        })
+    }
+}
+
+/// Nome file sicuro: solo il basename, deve essere un .jar.
+fn safe_filename(name: &str) -> Option<String> {
+    let base = Path::new(name.trim())
+        .file_name()?
+        .to_string_lossy()
+        .to_string();
+    (base.to_lowercase().ends_with(".jar") && base != ".jar").then_some(base)
 }
 
 pub struct ModrinthClient {
@@ -91,21 +134,23 @@ impl ModrinthClient {
         Ok(project)
     }
 
-    pub async fn search_mods(
+    pub async fn search(
         &self,
         query: &str,
-        mc_version: Option<&str>,
-        loader: Option<&str>,
+        target: &InstallTarget,
         limit: u32,
     ) -> Result<Vec<ModrinthSearchHit>> {
-        let mut facets = vec![r#"["project_type:mod"]"#.to_string()];
-
-        if let Some(l) = loader {
-            facets.push(format!(r#"["categories:{}"]"#, l.to_lowercase()));
+        let mut facets = vec![format!(r#"["project_type:{}"]"#, target.project_type)];
+        if !target.loaders.is_empty() {
+            // Valori nello stesso array interno = OR (paper OR spigot OR bukkit)
+            let ors: Vec<String> = target
+                .loaders
+                .iter()
+                .map(|l| format!(r#""categories:{}""#, l))
+                .collect();
+            facets.push(format!("[{}]", ors.join(",")));
         }
-        if let Some(v) = mc_version {
-            facets.push(format!(r#"["versions:{}"]"#, v));
-        }
+        facets.push(format!(r#"["versions:{}"]"#, target.mc_version));
 
         let facets_json = format!("[{}]", facets.join(","));
         let url = format!("{}/search", MODRINTH_API_URL);
@@ -144,15 +189,14 @@ impl ModrinthClient {
     pub async fn get_compatible_version(
         &self,
         project_slug_or_id: &str,
-        mc_version: &str,
-        loader: &str,
+        target: &InstallTarget,
     ) -> Result<ModrinthVersion> {
         let url = format!(
             "{}/project/{}/version",
             MODRINTH_API_URL, project_slug_or_id
         );
-        let game_versions_json = serde_json::to_string(&vec![mc_version])?;
-        let loaders_json = serde_json::to_string(&vec![loader.to_lowercase()])?;
+        let game_versions_json = serde_json::to_string(&vec![&target.mc_version])?;
+        let loaders_json = serde_json::to_string(&target.loaders)?;
 
         let res = self
             .client
@@ -167,7 +211,7 @@ impl ModrinthClient {
 
         if !res.status().is_success() {
             anyhow::bail!(
-                "Mod '{}' non trovata su Modrinth o errore API: {}",
+                "'{}' non trovato su Modrinth o errore API: {}",
                 project_slug_or_id,
                 res.status()
             );
@@ -180,22 +224,75 @@ impl ModrinthClient {
             )
         })?;
 
-        let version = versions.into_iter().next().with_context(|| {
-            format!(
-                "Nessuna versione di '{}' compatibile trovata per Minecraft {} e loader {}",
-                project_slug_or_id, mc_version, loader
-            )
-        })?;
+        // Modrinth le restituisce dalla più recente: preferisci il primo loader
+        // dell'elenco (es. "paper" prima di "bukkit").
+        let pick = target
+            .loaders
+            .iter()
+            .find_map(|l| versions.iter().find(|v| v.loaders.contains(l)).cloned())
+            .or_else(|| versions.first().cloned());
 
-        Ok(version)
+        pick.with_context(|| {
+            format!(
+                "Nessuna versione di '{}' compatibile con Minecraft {} ({})",
+                project_slug_or_id,
+                target.mc_version,
+                target.loaders.join("/")
+            )
+        })
+    }
+
+    /// Progetti Modrinth già presenti nella cartella: project_id → file.
+    /// Usa la ricerca per hash (`POST /version_files`): i jar non presenti su
+    /// Modrinth vengono semplicemente ignorati.
+    pub async fn installed_projects(&self, dir: &Path) -> Result<HashMap<String, Vec<PathBuf>>> {
+        let mut by_hash: HashMap<String, PathBuf> = HashMap::new();
+        if dir.exists() {
+            for entry in std::fs::read_dir(dir)?.flatten() {
+                let path = entry.path();
+                let is_jar = path
+                    .extension()
+                    .map(|e| e.eq_ignore_ascii_case("jar"))
+                    .unwrap_or(false);
+                if path.is_file() && is_jar {
+                    if let Ok(h) = super::sha512_file(&path) {
+                        by_hash.insert(h, path);
+                    }
+                }
+            }
+        }
+        let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        if by_hash.is_empty() {
+            return Ok(out);
+        }
+        let body = serde_json::json!({
+            "hashes": by_hash.keys().collect::<Vec<_>>(),
+            "algorithm": "sha512",
+        });
+        let res = self
+            .client
+            .post(format!("{}/version_files", MODRINTH_API_URL))
+            .json(&body)
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            anyhow::bail!("Modrinth version_files ha risposto {}", res.status());
+        }
+        let map: HashMap<String, ModrinthVersion> = res.json().await?;
+        for (hash, version) in map {
+            if let Some(path) = by_hash.get(&hash) {
+                out.entry(version.project_id)
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+        Ok(out)
     }
 
     pub async fn install_mod_with_dependencies(
         &self,
         slug_or_id: &str,
-        mc_version: &str,
-        loader: &str,
-        mods_dir: &Path,
+        target: &InstallTarget,
         installed_projects: &mut HashSet<String>,
     ) -> Result<Vec<String>> {
         let clean_slug = slug_or_id
@@ -211,25 +308,22 @@ impl ModrinthClient {
         if let Ok(project) = self.get_project(&clean_slug).await {
             if project.server_side == "unsupported" {
                 anyhow::bail!(
-                    "La mod '{}' è marcata come non supportata lato server su Modrinth (server_side: unsupported). Installazione annullata.",
+                    "'{}' è marcata come non supportata lato server su Modrinth (server_side: unsupported). Installazione annullata.",
                     clean_slug
                 );
             }
         }
 
-        let version = self
-            .get_compatible_version(&clean_slug, mc_version, loader)
-            .await?;
-        self.install_version_files(&version, mc_version, loader, mods_dir, installed_projects)
+        let version = self.get_compatible_version(&clean_slug, target).await?;
+        installed_projects.insert(clean_slug);
+        self.install_version_files(&version, target, installed_projects)
             .await
     }
 
     pub async fn install_version_files(
         &self,
         version: &ModrinthVersion,
-        mc_version: &str,
-        loader: &str,
-        mods_dir: &Path,
+        target: &InstallTarget,
         installed_projects: &mut HashSet<String>,
     ) -> Result<Vec<String>> {
         if installed_projects.contains(&version.project_id)
@@ -250,29 +344,53 @@ impl ModrinthClient {
                     version.name
                 )
             })?;
+        let filename = safe_filename(&file.filename).with_context(|| {
+            format!(
+                "Nome file non valido da Modrinth per {}: '{}'",
+                version.name, file.filename
+            )
+        })?;
 
-        tokio::fs::create_dir_all(mods_dir).await?;
-        let target_path = mods_dir.join(&file.filename);
-        if target_path.exists() {
-            println!(
-                "⚠ Il file '{}' esiste già in mods/: verrà SOVRASCRITTO.",
-                file.filename
-            );
+        tokio::fs::create_dir_all(&target.dir).await?;
+        // Versioni precedenti dello stesso progetto già installate: vanno
+        // rimosse DOPO il download, altrimenti due copie = crash all'avvio.
+        let previous: Vec<PathBuf> = self
+            .installed_projects(&target.dir)
+            .await
+            .ok()
+            .and_then(|mut m| m.remove(&version.project_id))
+            .unwrap_or_default();
+
+        let target_path = target.dir.join(&filename);
+        println!("Installazione [{}]...", filename);
+        download_file_with_progress(&self.client, &file.url, &target_path, &filename).await?;
+
+        if let Some(expected) = file.hashes.get("sha512") {
+            verify_hash(&target_path, expected, "sha512")?;
+        } else if let Some(expected) = file.hashes.get("sha1") {
+            verify_hash(&target_path, expected, "sha1")?;
         }
 
-        println!("Installazione mod [{}]...", file.filename);
-        download_file_with_progress(&self.client, &file.url, &target_path, &file.filename).await?;
+        for old in previous {
+            if old != target_path {
+                println!(
+                    "↳ Rimossa versione precedente: {}",
+                    old.file_name().unwrap_or_default().to_string_lossy()
+                );
+                let _ = tokio::fs::remove_file(&old).await;
+            }
+        }
+
         installed_projects.insert(version.project_id.clone());
         installed_projects.insert(version.id.clone());
 
-        let mut downloaded_files = vec![file.filename.clone()];
+        let mut downloaded_files = vec![filename];
 
-        // Dipendenze required: un errore qui NON deve essere silenzioso (prima
-        // la mod veniva installata comunque e poi non funzionava senza di esse).
+        // Dipendenze required: un errore qui NON deve essere silenzioso.
         for dep in &version.dependencies {
             if dep.dependency_type == "incompatible" {
                 println!(
-                    "⚠ ATENZIONE: '{}' è INCOMPATIBILE con un'altra mod richiesta da questa versione (project_id: {:?}). Non installarle insieme o il server crashcherà.",
+                    "⚠ ATTENZIONE: '{}' è INCOMPATIBILE con un altro progetto (project_id: {:?}). Non installarli insieme o il server andrà in crash.",
                     version.name, dep.project_id
                 );
             }
@@ -291,31 +409,25 @@ impl ModrinthClient {
                             ver_id, version.name
                         )
                     })?;
-                    // Anche le dipendenze devono essere utilizzabili lato server
                     if let Ok(dep_project) = self.get_project(&dep_ver.project_id).await {
                         if dep_project.server_side == "unsupported" {
                             anyhow::bail!(
-                                "La dipendenza richiesta '{}' è marcata come client-only su Modrinth: la mod '{}' non può funzionare su un server.",
+                                "La dipendenza richiesta '{}' è marcata come client-only su Modrinth: '{}' non può funzionare su un server.",
                                 dep_project.title,
                                 version.name
                             );
                         }
                     }
                     println!("↳ Dipendenza richiesta: {}", dep_ver.name);
-                    let mut dep_files = Box::pin(self.install_version_files(
-                        &dep_ver,
-                        mc_version,
-                        loader,
-                        mods_dir,
-                        installed_projects,
-                    ))
-                    .await
-                    .map_err(|e| {
-                        e.context(format!(
-                            "Installazione della dipendenza richiesta di '{}' fallita",
-                            version.name
-                        ))
-                    })?;
+                    let mut dep_files =
+                        Box::pin(self.install_version_files(&dep_ver, target, installed_projects))
+                            .await
+                            .map_err(|e| {
+                                e.context(format!(
+                                    "Installazione della dipendenza richiesta di '{}' fallita",
+                                    version.name
+                                ))
+                            })?;
                     downloaded_files.append(&mut dep_files);
                     handled = true;
                 }
@@ -327,9 +439,7 @@ impl ModrinthClient {
                         println!("↳ Dipendenza richiesta (progetto): {}", proj_id);
                         let mut dep_files = Box::pin(self.install_mod_with_dependencies(
                             proj_id,
-                            mc_version,
-                            loader,
-                            mods_dir,
+                            target,
                             installed_projects,
                         ))
                         .await
@@ -340,10 +450,8 @@ impl ModrinthClient {
                             ))
                         })?;
                         downloaded_files.append(&mut dep_files);
-                        handled = true;
-                    } else {
-                        handled = true;
                     }
+                    handled = true;
                 }
             }
 
@@ -360,6 +468,36 @@ impl ModrinthClient {
         Ok(downloaded_files)
     }
 
+    /// Per ogni progetto Modrinth installato, indica se esiste una versione
+    /// per la nuova versione MC (usato prima di un upgrade). Restituisce i
+    /// nomi file dei jar SENZA versione compatibile.
+    pub async fn incompatible_with(
+        &self,
+        dir: &Path,
+        new_target: &InstallTarget,
+    ) -> Result<Vec<String>> {
+        let installed = self.installed_projects(dir).await?;
+        let mut missing = Vec::new();
+        for (project_id, files) in installed {
+            if self
+                .get_compatible_version(&project_id, new_target)
+                .await
+                .is_err()
+            {
+                for f in files {
+                    missing.push(
+                        f.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        missing.sort();
+        Ok(missing)
+    }
+
     pub async fn list_installed_mods(mods_dir: &Path) -> Result<Vec<String>> {
         let mut list = Vec::new();
         if !mods_dir.exists() {
@@ -370,7 +508,7 @@ impl ModrinthClient {
             let path = entry.path();
             if path.is_file() {
                 if let Some(ext) = path.extension() {
-                    if ext == "jar" {
+                    if ext.eq_ignore_ascii_case("jar") {
                         if let Some(name) = path.file_name() {
                             list.push(name.to_string_lossy().to_string());
                         }
@@ -380,5 +518,118 @@ impl ModrinthClient {
         }
         list.sort();
         Ok(list)
+    }
+}
+
+/// Trova il jar da rimuovere: nome file esatto, nome + ".jar", oppure un
+/// unico file il cui nome inizia con lo slug (es. "lithium" →
+/// "lithium-fabric-0.15.0.jar"). Solo basename: nessun path traversal.
+pub fn resolve_installed_file(dir: &Path, name: &str) -> Result<PathBuf> {
+    let base = Path::new(name.trim())
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty() && n != "..")
+        .with_context(|| format!("Nome non valido: '{}'", name))?;
+    for candidate in [base.clone(), format!("{}.jar", base)] {
+        let p = dir.join(&candidate);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let lower = base.to_lowercase();
+    let matches: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .filter(|p| {
+                    let n = p
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase();
+                    n.ends_with(".jar")
+                        && n.starts_with(&lower)
+                        && n[lower.len()..]
+                            .chars()
+                            .next()
+                            .map(|c| matches!(c, '-' | '_' | '+' | '.'))
+                            .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().unwrap()),
+        0 => anyhow::bail!("Nessun file '{}' trovato in {}", base, dir.display()),
+        _ => anyhow::bail!(
+            "'{}' corrisponde a più file ({}): specifica il nome completo.",
+            base,
+            matches
+                .iter()
+                .map(|p| p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filename_sanitizing() {
+        assert_eq!(
+            safe_filename("lithium-0.1.jar").as_deref(),
+            Some("lithium-0.1.jar")
+        );
+        assert_eq!(
+            safe_filename("../../.gsmm.jar").as_deref(),
+            Some(".gsmm.jar")
+        );
+        assert_eq!(safe_filename("evil.sh"), None);
+        assert_eq!(safe_filename(".."), None);
+    }
+
+    #[test]
+    fn target_dirs_per_loader() {
+        let d = Path::new("/srv/mc");
+        let t = InstallTarget::for_server(d, "26.4", &LoaderType::Paper).unwrap();
+        assert_eq!(t.dir, d.join("plugins"));
+        assert_eq!(t.project_type, "plugin");
+        assert_eq!(t.loaders[0], "paper");
+        let t = InstallTarget::for_server(d, "26.4", &LoaderType::Fabric).unwrap();
+        assert_eq!(t.dir, d.join("mods"));
+        assert!(InstallTarget::for_server(d, "26.4", &LoaderType::Vanilla).is_err());
+    }
+
+    #[test]
+    fn resolve_by_slug_prefix() {
+        let dir = std::env::temp_dir().join(format!("gsmm-mods-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "lithium-fabric-0.15.jar",
+            "lithiumextra-1.0.jar",
+            "sodium-1.jar",
+        ] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        assert_eq!(
+            resolve_installed_file(&dir, "lithium").unwrap(),
+            dir.join("lithium-fabric-0.15.jar")
+        );
+        assert_eq!(
+            resolve_installed_file(&dir, "sodium-1.jar").unwrap(),
+            dir.join("sodium-1.jar")
+        );
+        assert!(resolve_installed_file(&dir, "../sodium-1.jar").is_ok());
+        assert!(resolve_installed_file(&dir, "../../etc/passwd").is_err());
+        assert!(resolve_installed_file(&dir, "nope").is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

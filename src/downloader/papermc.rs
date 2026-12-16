@@ -5,10 +5,10 @@ use std::path::Path;
 
 use super::{download_file_with_progress, http_client, verify_hash, ServerInstall};
 
-/// Progetto Paper: usa la nuova Fill API v3 (api.papermc.io v2 è in dismissione),
-/// con fallback automatico alla vecchia v2 in caso di errore.
+/// PaperMC Fill API v3. La vecchia api.papermc.io/v2 è stata dismessa
+/// (risponde `"error":"sunset"`), quindi non c'è più alcun fallback.
+/// Fill richiede uno User-Agent con contatto: lo imposta `http_client()`.
 const FILL_URL: &str = "https://fill.papermc.io/v3";
-const V2_URL: &str = "https://api.papermc.io/v2";
 
 #[derive(Debug, Deserialize)]
 struct FillBuild {
@@ -39,32 +39,32 @@ struct FillChecksums {
     sha256: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[allow(dead_code)]
-struct ProjectVersionsResponse {
-    versions: Vec<String>,
+impl FillBuild {
+    /// Canale della build ("STABLE", "BETA", "ALPHA", ...), maiuscolo.
+    fn channel_name(&self) -> String {
+        self.channel
+            .as_ref()
+            .and_then(|c| {
+                c.as_str()
+                    .map(str::to_string)
+                    .or_else(|| c.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            })
+            .unwrap_or_else(|| "SCONOSCIUTO".to_string())
+            .to_uppercase()
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct VersionBuildsResponse {
-    builds: Vec<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BuildInfoResponse {
-    downloads: BuildDownloads,
-}
-
-#[derive(Debug, Deserialize)]
-struct BuildDownloads {
-    application: BuildApplication,
-}
-
-#[derive(Debug, Deserialize)]
-struct BuildApplication {
-    name: String,
-    #[serde(default)]
-    sha256: Option<String>,
+/// Sceglie la build più recente con canale STABLE; se non ce ne sono
+/// (versione appena uscita) ripiega sulla più recente in assoluto.
+/// Restituisce anche se la build scelta è stabile.
+fn pick_build(builds: Vec<FillBuild>) -> Option<(FillBuild, bool)> {
+    let has_stable = builds.iter().any(|b| b.channel_name() == "STABLE");
+    builds
+        .into_iter()
+        .filter(|b| b.downloads.server_default.is_some())
+        .filter(|b| !has_stable || b.channel_name() == "STABLE")
+        .max_by_key(|b| b.id)
+        .map(|b| (b, has_stable))
 }
 
 pub struct PaperClient {
@@ -80,74 +80,63 @@ impl PaperClient {
         }
     }
 
-    /// Scarica l'ultima build stabile via Fill API v3.
-    /// Ritorna None se Fill non copre questo progetto/versione (→ fallback v2).
-    async fn download_via_fill(
+    async fn list_builds(&self, mc_version: &str) -> Result<Vec<FillBuild>> {
+        let url = format!(
+            "{FILL_URL}/projects/{}/versions/{}/builds",
+            self.project, mc_version
+        );
+        let res = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .with_context(|| format!("PaperMC Fill API non raggiungibile ({})", url))?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            anyhow::bail!(
+                "{} non ha build per Minecraft {} (versione non ancora supportata?)",
+                self.project,
+                mc_version
+            );
+        }
+        if !res.status().is_success() {
+            anyhow::bail!("PaperMC Fill API ha risposto {} per {}", res.status(), url);
+        }
+        res.json()
+            .await
+            .context("Risposta della PaperMC Fill API non riconosciuta")
+    }
+
+    pub async fn download_latest_build(
         &self,
         mc_version: &str,
         target_dir: &Path,
-    ) -> Result<Option<ServerInstall>> {
-        let url = format!(
-            "{FILL_URL}/projects/{}/versions/{}/builds/latest",
-            self.project, mc_version
-        );
-
-        let res = match self
-            .client
-            .get(&url)
-            .header("Accept", "application/vnd.papermc.fill.v3+json")
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                println!(
-                    "⚠ Fill API non raggiungibile ({}): provo la v2 legacy...",
-                    e
-                );
-                return Ok(None);
-            }
-        };
-
-        if !res.status().is_success() {
+    ) -> Result<ServerInstall> {
+        let builds = self.list_builds(mc_version).await?;
+        let (build, stable) = pick_build(builds).with_context(|| {
+            format!(
+                "Nessuna build scaricabile di {} per Minecraft {}",
+                self.project, mc_version
+            )
+        })?;
+        let channel = build.channel_name();
+        if !stable {
             println!(
-                "⚠ Fill API ha risposto {}: provo la v2 legacy...",
-                res.status()
+                "{}",
+                format!(
+                    "⚠ Nessuna build STABLE di {} per {}: uso la build {} (canale {}). PaperMC non dà supporto alle build sperimentali.",
+                    self.project, mc_version, build.id, channel
+                )
+                .yellow()
+                .bold()
             );
-            return Ok(None);
         }
 
-        let build: FillBuild = match res.json().await {
-            Ok(b) => b,
-            Err(e) => {
-                println!(
-                    "⚠ Risposta Fill non riconosciuta ({}): provo la v2 legacy...",
-                    e
-                );
-                return Ok(None);
-            }
-        };
-
-        let download = match build.downloads.server_default {
-            Some(d) => d,
-            None => return Ok(None),
-        };
-
+        let download = build
+            .downloads
+            .server_default
+            .expect("filtrata in pick_build");
         let jar_name = "server.jar";
         let target_path = target_dir.join(jar_name);
-
-        let channel = build
-            .channel
-            .and_then(|c| {
-                if c.is_string() {
-                    c.as_str().map(|s| s.to_string())
-                } else {
-                    c.get("name")
-                        .and_then(|n| n.as_str())
-                        .map(|s| s.to_string())
-                }
-            })
-            .unwrap_or_else(|| "sconosciuto".to_string());
 
         println!(
             "Scaricamento {} {} (Build {}, canale {})...",
@@ -157,105 +146,55 @@ impl PaperClient {
             &self.client,
             &download.url,
             &target_path,
-            &format!("{} {} Fill", self.project, mc_version),
+            &format!("{} {} build {}", self.project, mc_version, build.id),
         )
         .await?;
 
-        // Verifica SHA-256 se fornita
-        if let Some(checksums) = download.checksums {
-            if let Some(expected) = checksums.sha256 {
+        match download.checksums.and_then(|c| c.sha256) {
+            Some(expected) => {
                 verify_hash(&target_path, &expected, "sha256")?;
                 println!("{}", "✓ Verifica SHA-256 superata.".green());
             }
-        }
-
-        Ok(Some(ServerInstall::plain_jar(jar_name)))
-    }
-
-    pub async fn download_latest_build(
-        &self,
-        mc_version: &str,
-        target_dir: &Path,
-    ) -> Result<ServerInstall> {
-        // 1) Nuova Fill API
-        if let Some(jar) = self.download_via_fill(mc_version, target_dir).await? {
-            return Ok(jar);
-        }
-
-        // 2) Fallback: vecchia API v2
-        self.download_latest_build_v2(mc_version, target_dir).await
-    }
-
-    async fn download_latest_build_v2(
-        &self,
-        mc_version: &str,
-        target_dir: &Path,
-    ) -> Result<ServerInstall> {
-        let builds_url = format!(
-            "{}/projects/{}/versions/{}",
-            V2_URL, self.project, mc_version
-        );
-
-        let builds_resp: VersionBuildsResponse = self
-            .client
-            .get(&builds_url)
-            .send()
-            .await?
-            .json()
-            .await
-            .with_context(|| {
-                format!(
-                    "Nessuna build PaperMC trovata per {} {}",
-                    self.project, mc_version
-                )
-            })?;
-
-        let latest_build = builds_resp
-            .builds
-            .last()
-            .with_context(|| format!("Lista build vuota per {} {}", self.project, mc_version))?;
-
-        let build_info_url = format!(
-            "{}/projects/{}/versions/{}/builds/{}",
-            V2_URL, self.project, mc_version, latest_build
-        );
-
-        let build_info: BuildInfoResponse = self
-            .client
-            .get(&build_info_url)
-            .send()
-            .await?
-            .json()
-            .await
-            .context("Impossibile recuperare i dettagli della build")?;
-
-        let file_name = build_info.downloads.application.name;
-        let download_url = format!(
-            "{}/projects/{}/versions/{}/builds/{}/downloads/{}",
-            V2_URL, self.project, mc_version, latest_build, file_name
-        );
-
-        let jar_name = "server.jar";
-        let target_path = target_dir.join(jar_name);
-
-        println!(
-            "Scaricamento {} {} (Build {}) [v2 legacy]...",
-            self.project, mc_version, latest_build
-        );
-        download_file_with_progress(
-            &self.client,
-            &download_url,
-            &target_path,
-            &format!("{} {} Build {}", self.project, mc_version, latest_build),
-        )
-        .await?;
-
-        // Anche il fallback v2 fornisce lo sha256: verifica come per la Fill API,
-        // altrimenti un download corrotto diventerebbe un crash a runtime oscuro.
-        if let Some(expected) = build_info.downloads.application.sha256 {
-            verify_hash(&target_path, &expected, "sha256")?;
+            None => {
+                if !super::looks_like_jar(&target_path) {
+                    let _ = std::fs::remove_file(&target_path);
+                    anyhow::bail!("Il file scaricato da PaperMC non è un jar valido.");
+                }
+            }
         }
 
         Ok(ServerInstall::plain_jar(jar_name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn builds(json: &str) -> Vec<FillBuild> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    const DL: &str = r#"{"server:default":{"name":"p.jar","url":"https://x/p.jar","checksums":{"sha256":"ab"}}}"#;
+
+    #[test]
+    fn picks_newest_stable_over_newer_alpha() {
+        let json = format!(
+            r#"[{{"id":30,"channel":"ALPHA","downloads":{DL}}},{{"id":25,"channel":"STABLE","downloads":{DL}}},{{"id":20,"channel":"STABLE","downloads":{DL}}}]"#
+        );
+        let (b, stable) = pick_build(builds(&json)).unwrap();
+        assert_eq!(b.id, 25);
+        assert!(stable);
+    }
+
+    #[test]
+    fn falls_back_to_newest_when_no_stable() {
+        let json = format!(
+            r#"[{{"id":3,"channel":"BETA","downloads":{DL}}},{{"id":7,"channel":{{"name":"alpha"}},"downloads":{DL}}}]"#
+        );
+        let (b, stable) = pick_build(builds(&json)).unwrap();
+        assert_eq!(b.id, 7);
+        assert!(!stable);
+        assert_eq!(b.channel_name(), "ALPHA");
     }
 }

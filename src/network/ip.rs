@@ -19,7 +19,7 @@ pub fn get_local_ip() -> Option<String> {
 
 pub async fn get_public_ip() -> Result<String> {
     let client = Client::builder()
-        .user_agent("GSMM/0.1.0")
+        .user_agent(crate::downloader::user_agent())
         .timeout(std::time::Duration::from_secs(4))
         .build()
         .unwrap_or_default();

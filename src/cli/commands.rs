@@ -5,16 +5,11 @@ use std::path::Path;
 
 use super::interactive::run_interactive_wizard;
 use super::BackupCommands;
-use super::{Commands, ModCommands, ServerCommands, ServiceCommands};
+use super::{Commands, ModCommands, RconCommands, ServerCommands, ServiceCommands};
 use crate::core::config::{LoaderType, ServerConfig};
 use crate::core::process::ServerManager;
-use crate::downloader::fabric::FabricClient;
-use crate::downloader::forge::ForgeClient;
-use crate::downloader::modrinth::ModrinthClient;
-use crate::downloader::mojang::MojangClient;
-use crate::downloader::neoforge::NeoForgeClient;
-use crate::downloader::papermc::PaperClient;
-use crate::downloader::purpur::PurpurClient;
+use crate::downloader::install_loader;
+use crate::downloader::modrinth::{resolve_installed_file, InstallTarget, ModrinthClient};
 use crate::network::port_check::{generate_diagnostics_report, print_diagnostics_report};
 use crate::registry::Registry;
 use crate::web::server::start_web_server;
@@ -88,7 +83,10 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
             if version.is_none() && loader.is_none() {
                 run_interactive_wizard(server_dir).await?;
             } else {
-                let mc_version = version.unwrap_or_else(|| "1.21.1".to_string());
+                let mc_version = match version {
+                    Some(v) => v,
+                    None => crate::downloader::latest_release_or_fallback().await,
+                };
                 // Un loader errato DEVE fallire, non degradare silenziosamente a Fabric
                 let loader_str_opt = loader.as_deref().unwrap_or("fabric");
                 let loader_enum = loader_str_opt.parse::<LoaderType>().map_err(|e| {
@@ -96,8 +94,8 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
                     e
                 })?;
 
-                let ram_max_mb = ram.unwrap_or(4096);
-                let ram_min_mb = (ram_max_mb / 2).max(1024);
+                let (ram_min_mb, ram_max_mb) =
+                    crate::core::config::normalize_ram(ram.unwrap_or(4096));
 
                 let server_name = name.unwrap_or_else(|| {
                     server_dir
@@ -112,66 +110,10 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
                     mc_version, loader_enum
                 );
 
-                let loader_str = loader_enum.to_string().to_lowercase();
-                let install = match loader_enum {
-                    LoaderType::Vanilla => {
-                        let client = MojangClient::new();
-                        client.download_server(&mc_version, server_dir).await?
-                    }
-                    LoaderType::Paper => {
-                        let client = PaperClient::new(&loader_str);
-                        client
-                            .download_latest_build(&mc_version, server_dir)
-                            .await?
-                    }
-                    LoaderType::Purpur => {
-                        let client = PurpurClient::new();
-                        client
-                            .download_latest_build(&mc_version, server_dir)
-                            .await?
-                    }
-                    LoaderType::Fabric => {
-                        let client = FabricClient::new();
-                        client.download_server(&mc_version, server_dir).await?
-                    }
-                    LoaderType::NeoForge => {
-                        let client = NeoForgeClient::new();
-                        client
-                            .download_and_install(&mc_version, server_dir, None)
-                            .await?
-                    }
-                    LoaderType::Forge => {
-                        let client = ForgeClient::new();
-                        client
-                            .download_and_install(&mc_version, server_dir, None)
-                            .await?
-                    }
-                };
+                let install = install_loader(&loader_enum, &mc_version, server_dir, None).await?;
 
                 if let Some(mod_list) = mods {
-                    let modrinth = ModrinthClient::new();
-                    let mods_dir = server_dir.join("mods");
-                    let mut installed = HashSet::new();
-                    for m in mod_list.split(',') {
-                        let trimmed = m.trim();
-                        if !trimmed.is_empty() {
-                            if let Err(e) = modrinth
-                                .install_mod_with_dependencies(
-                                    trimmed,
-                                    &mc_version,
-                                    &loader_str,
-                                    &mods_dir,
-                                    &mut installed,
-                                )
-                                .await
-                            {
-                                eprintln!(
-                                    "{}",
-                                    format!("✗ Impossibile installare '{}': {}", trimmed, e).red()
-                                );
-                            }
-                        }
-                    }
+                    install_initial_content(server_dir, &mc_version, &loader_enum, &mod_list).await;
                 }
 
                 ServerConfig::ensure_eula(server_dir).await?;
@@ -193,6 +135,7 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
                     launch_args_file: install.launch_args_file,
                     auto_restart: true,
                     discord_webhook_url: None,
+                    stop_timeout_secs: crate::core::config::DEFAULT_STOP_TIMEOUT_SECS,
                 };
                 config.save_to_dir(server_dir).await?;
 
@@ -222,8 +165,9 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
         Some(Commands::Start { ram, daemon }) => {
             let mut config = ServerConfig::load_from_dir(server_dir).await?;
             if let Some(r) = ram {
-                config.ram_max_mb = r;
-                config.ram_min_mb = (r / 2).max(1024);
+                let (min, max) = crate::core::config::normalize_ram(r);
+                config.ram_min_mb = min;
+                config.ram_max_mb = max;
             }
             let manager = ServerManager::new();
             if daemon {
@@ -232,8 +176,8 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
                 manager.run_attached_cli(server_dir, &config).await?;
             }
         }
-        Some(Commands::Stop) => {
-            stop_server_cli(server_dir).await?;
+        Some(Commands::Stop { force }) => {
+            stop_server_cli(server_dir, force).await?;
         }
         Some(Commands::Status) => {
             show_status_cli(server_dir).await?;
@@ -242,6 +186,8 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
             version,
             loader,
             backup,
+            allow_downgrade,
+            ignore_incompatible,
         }) => {
             if version.is_none() && loader.is_none() {
                 super::interactive::run_upgrade_wizard(server_dir).await?;
@@ -254,9 +200,17 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
                     None
                 };
                 let do_backup = backup.unwrap_or(true);
-                let res_msg =
-                    upgrade_server_core(server_dir, &target_version, target_loader, do_backup)
-                        .await?;
+                let res_msg = upgrade_server_core(
+                    server_dir,
+                    &target_version,
+                    target_loader,
+                    UpgradeOptions {
+                        backup: do_backup,
+                        allow_downgrade,
+                        ignore_incompatible,
+                    },
+                )
+                .await?;
                 println!("{}", format!("✓ {}", res_msg).green().bold());
             }
         }
@@ -329,6 +283,9 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
         }
         Some(Commands::Service(service_cmd)) => {
             handle_service_command(service_cmd, server_dir).await?;
+        }
+        Some(Commands::Rcon(cmd)) => {
+            handle_rcon_command(cmd, server_dir).await?;
         }
     }
 
@@ -458,74 +415,110 @@ async fn handle_service_command(cmd: ServiceCommands, server_dir: &Path) -> Resu
     Ok(())
 }
 
-// ─── Stop via lock file ───────────────────────────────────────────────────────
+// ─── Stop / RCON ──────────────────────────────────────────────────────────────
 
-/// Arresta un server avviato da un altro processo GSMM (attach, daemon o servizio),
-/// leggendo il PID Java dal lock file e inviando SIGTERM (shutdown hook JVM = salvataggio mondo).
-async fn stop_server_cli(server_dir: &Path) -> Result<()> {
-    let lock_path = server_dir.join(crate::core::process::LOCK_FILE_NAME);
-    if !lock_path.exists() {
-        anyhow::bail!(
-            "Nessun server GSMM risulta avviato in questa directory (lock file assente)."
-        );
-    }
-    let content = tokio::fs::read_to_string(&lock_path)
+/// Arresta un server avviato da un altro processo GSMM (attach, daemon o servizio).
+async fn stop_server_cli(server_dir: &Path, force: bool) -> Result<()> {
+    let timeout = ServerConfig::load_from_dir(server_dir)
         .await
-        .unwrap_or_default();
-    let pid: u32 = content
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("Lock file non valido."))?;
+        .map(|c| c.stop_timeout_secs)
+        .unwrap_or(crate::core::config::DEFAULT_STOP_TIMEOUT_SECS);
+    crate::core::process::stop_external(server_dir, timeout, force).await?;
+    println!("{}", "✓ Server arrestato correttamente.".green().bold());
+    Ok(())
+}
 
-    if !crate::core::metrics::process_alive(pid) {
-        let _ = tokio::fs::remove_file(&lock_path).await;
-        anyhow::bail!("Lock obsoleto: nessun processo attivo (rimosso).");
-    }
-
-    // Difesa dal PID recycling: non inviare mai SIGTERM a un processo che non è
-    // una JVM (il PID potrebbe essere stato riciclato da un altro programma).
-    if !crate::core::metrics::pid_is_java(pid) {
-        let _ = tokio::fs::remove_file(&lock_path).await;
-        anyhow::bail!(
-            "Lock obsoleto: il PID {} è vivo ma non è un processo Java (lock rimosso).",
-            pid
-        );
-    }
-
-    println!(
-        "Invio segnale di arresto al server (PID {})...",
-        pid.to_string().cyan()
-    );
-
-    #[cfg(unix)]
-    {
-        // SIGTERM: la JVM esegue gli shutdown hook (salvataggio del mondo) ed esce
-        let _ = std::process::Command::new("kill")
-            .arg(pid.to_string())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = tokio::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/F"])
-            .status()
-            .await;
-    }
-
-    for _ in 0..60 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        if !crate::core::metrics::process_alive(pid) {
-            let _ = tokio::fs::remove_file(&lock_path).await;
-            println!("{}", "✓ Server arrestato correttamente.".green().bold());
-            return Ok(());
+async fn handle_rcon_command(cmd: RconCommands, server_dir: &Path) -> Result<()> {
+    match cmd {
+        RconCommands::Enable => {
+            let port = ServerConfig::load_from_dir(server_dir)
+                .await
+                .map(|c| c.port)
+                .unwrap_or(25565);
+            if let Some(existing) = crate::core::rcon::RconSettings::from_server_dir(server_dir) {
+                println!(
+                    "{}",
+                    format!("RCON è già attivo sulla porta {}.", existing.port).green()
+                );
+                return Ok(());
+            }
+            let rcon_port = crate::core::config::rcon_port_for(port);
+            crate::core::config::set_properties(
+                server_dir,
+                &[
+                    ("enable-rcon", "true".to_string()),
+                    ("rcon.port", rcon_port.to_string()),
+                    ("rcon.password", crate::core::rcon::random_password()),
+                    ("broadcast-rcon-to-ops", "false".to_string()),
+                ],
+            )
+            .await?;
+            println!(
+                "{}",
+                format!(
+                    "✓ RCON attivato sulla porta {} con password casuale. Riavvia il server per applicarlo.",
+                    rcon_port
+                )
+                .green()
+                .bold()
+            );
+            println!(
+                "{}",
+                "  ⚠ Non aprire questa porta sul router: serve solo a GSMM in locale.".yellow()
+            );
+        }
+        RconCommands::Exec { command } => {
+            let line = command.join(" ");
+            let out = crate::core::rcon::exec(server_dir, &line).await?;
+            if out.trim().is_empty() {
+                println!("{}", "(nessuna risposta)".bright_black());
+            } else {
+                println!("{}", out);
+            }
         }
     }
+    Ok(())
+}
 
-    anyhow::bail!(
-        "Il server non si è arrestato entro 30 secondi: verifica manualmente il PID {}.",
-        pid
-    );
+/// Installa mod/plugin iniziali (init); gli errori non bloccano la creazione.
+pub async fn install_initial_content(
+    server_dir: &Path,
+    mc_version: &str,
+    loader: &LoaderType,
+    list: &str,
+) {
+    let target = match InstallTarget::for_server(server_dir, mc_version, loader) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{}", format!("⚠ {}", e).yellow());
+            return;
+        }
+    };
+    let modrinth = ModrinthClient::new();
+    let mut installed = HashSet::new();
+    for m in list.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+        match modrinth
+            .install_mod_with_dependencies(m, &target, &mut installed)
+            .await
+        {
+            Ok(files) => {
+                for f in files {
+                    println!("  ✓ Installato: {}", f.green());
+                }
+            }
+            Err(e) => eprintln!(
+                "{}",
+                format!("✗ Impossibile installare '{}': {}", m, e).red()
+            ),
+        }
+    }
+}
+
+/// Target Modrinth del server nella directory (mods/ o plugins/).
+async fn server_target(server_dir: &Path) -> Result<(ServerConfig, InstallTarget)> {
+    let config = ServerConfig::load_from_dir(server_dir).await?;
+    let target = InstallTarget::for_server(server_dir, &config.mc_version, &config.loader)?;
+    Ok((config, target))
 }
 
 // ─── Status / Search / Add / List / Remove ────────────────────────────────────
@@ -551,12 +544,17 @@ pub async fn show_status_cli(server_dir: &Path) -> Result<()> {
         config.ram_min_mb, config.ram_max_mb
     );
 
-    let mods_dir = server_dir.join("mods");
-    if let Ok(installed_mods) = ModrinthClient::list_installed_mods(&mods_dir).await {
-        println!("• Mod installate ({}):", installed_mods.len());
-        for m in installed_mods {
-            println!("  - {}", m);
+    if let Some(sub) = config.loader.content_dir() {
+        if let Ok(installed) = ModrinthClient::list_installed_mods(&server_dir.join(sub)).await {
+            println!("• Contenuti in {}/ ({}):", sub, installed.len());
+            for m in installed {
+                println!("  - {}", m);
+            }
         }
+    }
+    match crate::core::process::running_java_pid(server_dir) {
+        Some(pid) => println!("• Stato:         {} (PID {})", "in esecuzione".green(), pid),
+        None => println!("• Stato:         {}", "fermo".yellow()),
     }
     println!(
         "{}",
@@ -566,18 +564,18 @@ pub async fn show_status_cli(server_dir: &Path) -> Result<()> {
 }
 
 pub async fn search_mods_cli(query: &str, limit: u32, server_dir: &Path) -> Result<()> {
-    let config = ServerConfig::load_from_dir(server_dir).await?;
-    let loader_str = config.loader.to_string().to_lowercase();
+    let (config, target) = server_target(server_dir).await?;
     let modrinth = ModrinthClient::new();
     println!(
-        "Ricerca mod '{}' per MC {} (loader: {})...",
-        query, config.mc_version, loader_str
+        "Ricerca {} '{}' per MC {} ({})...",
+        target.project_type,
+        query,
+        config.mc_version,
+        target.loaders.join("/")
     );
-    let results = modrinth
-        .search_mods(query, Some(&config.mc_version), Some(&loader_str), limit)
-        .await?;
+    let results = modrinth.search(query, &target, limit).await?;
     if results.is_empty() {
-        println!("Nessuna mod trovata per '{}'.", query);
+        println!("Nessun risultato per '{}'.", query);
     } else {
         println!("\nRisultati trovati:");
         for hit in results {
@@ -591,23 +589,15 @@ pub async fn search_mods_cli(query: &str, limit: u32, server_dir: &Path) -> Resu
 
 pub async fn add_mods_cli(slugs: &[String], server_dir: &Path) -> Result<()> {
     if slugs.is_empty() {
-        anyhow::bail!("Specifica almeno uno slug o nome di mod da installare.");
+        anyhow::bail!("Specifica almeno uno slug o nome da installare.");
     }
-    let config = ServerConfig::load_from_dir(server_dir).await?;
-    let loader_str = config.loader.to_string().to_lowercase();
+    let (_, target) = server_target(server_dir).await?;
     let modrinth = ModrinthClient::new();
-    let mods_dir = server_dir.join("mods");
     let mut installed = HashSet::new();
     for slug in slugs {
         println!("\nDownload di '{}' da Modrinth...", slug);
         match modrinth
-            .install_mod_with_dependencies(
-                slug,
-                &config.mc_version,
-                &loader_str,
-                &mods_dir,
-                &mut installed,
-            )
+            .install_mod_with_dependencies(slug, &target, &mut installed)
             .await
         {
             Ok(files) => {
@@ -622,11 +612,11 @@ pub async fn add_mods_cli(slugs: &[String], server_dir: &Path) -> Result<()> {
 }
 
 pub async fn list_mods_cli(server_dir: &Path) -> Result<()> {
-    let mods_dir = server_dir.join("mods");
-    let mods = ModrinthClient::list_installed_mods(&mods_dir).await?;
+    let (_, target) = server_target(server_dir).await?;
+    let mods = ModrinthClient::list_installed_mods(&target.dir).await?;
     println!(
-        "\n📦 Mod installate in '{}' (totale: {}):",
-        mods_dir.display(),
+        "\n📦 Installati in '{}' (totale: {}):",
+        target.dir.display(),
         mods.len()
     );
     for m in mods {
@@ -636,24 +626,16 @@ pub async fn list_mods_cli(server_dir: &Path) -> Result<()> {
 }
 
 pub async fn remove_mod_cli(filename: &str, server_dir: &Path) -> Result<()> {
-    let mods_dir = server_dir.join("mods");
-    let file_path = mods_dir.join(filename);
-    if file_path.exists() {
-        tokio::fs::remove_file(&file_path).await?;
-        println!("✓ Rimossa mod: {}", filename.green());
-    } else {
-        let with_jar = mods_dir.join(format!("{}.jar", filename));
-        if with_jar.exists() {
-            tokio::fs::remove_file(&with_jar).await?;
-            println!("✓ Rimossa mod: {}.jar", filename.green());
-        } else {
-            anyhow::bail!(
-                "File mod '{}' non trovato in {}",
-                filename,
-                mods_dir.display()
-            );
-        }
-    }
+    let (_, target) = server_target(server_dir).await?;
+    let path = resolve_installed_file(&target.dir, filename)?;
+    tokio::fs::remove_file(&path).await?;
+    println!(
+        "✓ Rimosso: {}",
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .green()
+    );
     Ok(())
 }
 
@@ -673,13 +655,116 @@ pub async fn check_network_cli(port: Option<u16>, server_dir: &Path) -> Result<(
     Ok(())
 }
 
+/// Opzioni di `upgrade_server_core`.
+#[derive(Debug, Clone, Copy)]
+pub struct UpgradeOptions {
+    pub backup: bool,
+    pub allow_downgrade: bool,
+    pub ignore_incompatible: bool,
+}
+
+/// true se `new_version` è precedente a `current` (downgrade del mondo).
+pub fn is_downgrade(current: &str, new_version: &str) -> bool {
+    matches!(
+        crate::core::mcversion::compare(new_version, current),
+        Some(std::cmp::Ordering::Less)
+    )
+}
+
+/// Mod/plugin installati senza una versione compatibile con il nuovo target.
+/// Errori di rete → lista vuota con avviso (non blocca l'upgrade).
+pub async fn incompatible_content(
+    server_dir: &Path,
+    current: &ServerConfig,
+    new_version: &str,
+    new_loader: &LoaderType,
+) -> Vec<String> {
+    let (Some(old_sub), Ok(target)) = (
+        current.loader.content_dir(),
+        InstallTarget::for_server(server_dir, new_version, new_loader),
+    ) else {
+        return Vec::new();
+    };
+    // Cambio di famiglia (mods/ ↔ plugins/): i vecchi contenuti non verranno caricati
+    if server_dir.join(old_sub) != target.dir {
+        return Vec::new();
+    }
+    match ModrinthClient::new()
+        .incompatible_with(&target.dir, &target)
+        .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            println!(
+                "{}",
+                format!("⚠ Impossibile verificare la compatibilità delle mod: {}", e).yellow()
+            );
+            Vec::new()
+        }
+    }
+}
+
 pub async fn upgrade_server_core(
     server_dir: &Path,
     new_version: &str,
     new_loader: Option<LoaderType>,
-    do_backup: bool,
+    opts: UpgradeOptions,
 ) -> Result<String> {
-    if do_backup {
+    let mut config = ServerConfig::load_from_dir(server_dir).await?;
+
+    // Prima di tutto: niente upgrade (né backup senza save-off) col server acceso,
+    // qualunque processo GSMM lo stia gestendo.
+    if let Some(pid) = crate::core::process::running_java_pid(server_dir) {
+        anyhow::bail!(
+            "Il server risulta in esecuzione (PID {}). Arrestalo prima di aggiornare.",
+            pid
+        );
+    }
+
+    if is_downgrade(&config.mc_version, new_version) && !opts.allow_downgrade {
+        anyhow::bail!(
+            "{} è precedente alla versione attuale {}: Minecraft non supporta il downgrade dei mondi (rischio di corruzione). Ripristina un backup compatibile, oppure usa --allow-downgrade se sai cosa stai facendo.",
+            new_version,
+            config.mc_version
+        );
+    }
+
+    let loader = new_loader.unwrap_or_else(|| config.loader.clone());
+
+    let incompatible = incompatible_content(server_dir, &config, new_version, &loader).await;
+    if !incompatible.is_empty() {
+        let list = incompatible.join(", ");
+        if !opts.ignore_incompatible {
+            anyhow::bail!(
+                "Queste mod/plugin non hanno una versione per MC {} ({}): {}. Rimuovile o aggiornale, oppure usa --ignore-incompatible.",
+                new_version,
+                loader,
+                list
+            );
+        }
+        println!(
+            "{}",
+            format!(
+                "⚠ Contenuti senza versione compatibile (ignorati): {}",
+                list
+            )
+            .yellow()
+        );
+    }
+    if let (Some(old), Some(new)) = (config.loader.content_dir(), loader.content_dir()) {
+        if old != new && server_dir.join(old).exists() {
+            println!(
+                "{}",
+                format!(
+                    "⚠ Cambio loader: i contenuti in {}/ non verranno caricati da {} (usa {}/).",
+                    old, loader, new
+                )
+                .yellow()
+            );
+        }
+    }
+
+    if opts.backup {
         println!("Creazione copia di backup del mondo...");
         let bpath = crate::core::backup::create_world_backup(
             server_dir,
@@ -693,66 +778,14 @@ pub async fn upgrade_server_core(
         );
     }
 
-    let mut config = ServerConfig::load_from_dir(server_dir).await?;
-
-    // Non aggiornare con il server in esecuzione (via lock file)
-    let lock_path = server_dir.join(crate::core::process::LOCK_FILE_NAME);
-    if lock_path.exists() {
-        let content = tokio::fs::read_to_string(&lock_path)
-            .await
-            .unwrap_or_default();
-        if let Some(pid) = content
-            .split_whitespace()
-            .next()
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            if pid != std::process::id() && crate::core::metrics::process_alive(pid) {
-                anyhow::bail!(
-                    "Il server risulta in esecuzione (PID {}). Arrestalo prima di aggiornare.",
-                    pid
-                );
-            }
-        }
-    }
-
-    let loader = new_loader.unwrap_or(config.loader);
-    let loader_str = loader.to_string().to_lowercase();
-
     println!("Scaricamento server per MC {} ({loader})...", new_version);
-    let install = match loader {
-        LoaderType::Vanilla => {
-            let client = MojangClient::new();
-            client.download_server(new_version, server_dir).await?
-        }
-        LoaderType::Paper => {
-            let client = PaperClient::new(&loader_str);
-            client
-                .download_latest_build(new_version, server_dir)
-                .await?
-        }
-        LoaderType::Purpur => {
-            let client = PurpurClient::new();
-            client
-                .download_latest_build(new_version, server_dir)
-                .await?
-        }
-        LoaderType::Fabric => {
-            let client = FabricClient::new();
-            client.download_server(new_version, server_dir).await?
-        }
-        LoaderType::NeoForge => {
-            let client = NeoForgeClient::new();
-            client
-                .download_and_install(new_version, server_dir, None)
-                .await?
-        }
-        LoaderType::Forge => {
-            let client = ForgeClient::new();
-            client
-                .download_and_install(new_version, server_dir, None)
-                .await?
-        }
-    };
+    let install = install_loader(
+        &loader,
+        new_version,
+        server_dir,
+        config.java_path.as_deref(),
+    )
+    .await?;
 
     config.mc_version = new_version.to_string();
     config.loader = loader;
@@ -950,7 +983,7 @@ pub async fn handle_console_input(
                     "add" => {
                         let slugs: Vec<String> = args[2..].iter().map(|s| s.to_string()).collect();
                         let _ = add_mods_cli(&slugs, server_dir).await;
-                        println!("{}", "💡 Nota: Le mod sono state scaricate in mods/. Verranno caricate al prossimo riavvio del server.".yellow());
+                        println!("{}", "💡 Nota: i file sono in mods/ (o plugins/ su Paper/Purpur) e verranno caricati al prossimo riavvio del server.".yellow());
                     }
                     "list" => {
                         let _ = list_mods_cli(server_dir).await;
