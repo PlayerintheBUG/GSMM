@@ -308,6 +308,11 @@ impl ServerConfig {
         let mut out_lines: Vec<String> = Vec::new();
         let mut seen_port = false;
         let mut seen_query = false;
+        let old_port: Option<u16> = content.lines().find_map(|l| {
+            l.trim_start()
+                .strip_prefix("server-port=")
+                .and_then(|v| v.trim().parse().ok())
+        });
 
         for line in content.lines() {
             let trimmed = line.trim_start();
@@ -323,6 +328,15 @@ impl ServerConfig {
                 }
                 out_lines.push(format!("query.port={port}"));
                 seen_query = true;
+            } else if let (Some(old), Some(v)) = (old_port, trimmed.strip_prefix("rcon.port=")) {
+                // Se rcon.port segue la convenzione GSMM (porta di gioco + 10),
+                // lo spostiamo insieme alla porta di gioco.
+                if old != port && v.trim().parse::<u32>().ok() == Some(old as u32 + 10) {
+                    out_lines.push(format!("rcon.port={}", rcon_port_for(port)));
+                    changed = true;
+                } else {
+                    out_lines.push(line.to_string());
+                }
             } else {
                 out_lines.push(line.to_string());
             }
@@ -350,6 +364,30 @@ impl ServerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sync_port_moves_gsmm_rcon_port() {
+        let dir = std::env::temp_dir().join(format!("gsmm-sync-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("server.properties");
+        std::fs::write(&p, "server-port=25565\nquery.port=25565\nrcon.port=25575\n").unwrap();
+        assert!(ServerConfig::sync_port_in_properties(&dir, 25600)
+            .await
+            .unwrap());
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(s.contains("server-port=25600"));
+        assert!(s.contains("rcon.port=25610"));
+
+        // rcon.port personalizzato: non va toccato
+        std::fs::write(&p, "server-port=25565\nquery.port=25565\nrcon.port=30000\n").unwrap();
+        ServerConfig::sync_port_in_properties(&dir, 25600)
+            .await
+            .unwrap();
+        assert!(std::fs::read_to_string(&p)
+            .unwrap()
+            .contains("rcon.port=30000"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn loader_type_parse() {
