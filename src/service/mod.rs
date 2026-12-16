@@ -59,10 +59,9 @@ pub async fn uninstall_service(server_name: &str) -> Result<()> {
 
 /// Mostra lo stato del servizio di sistema.
 pub async fn service_status(server_name: &str) -> Result<()> {
-    let unit = format!("gsmm-{}.service", server_name);
-
     #[cfg(target_os = "linux")]
     {
+        let unit = format!("gsmm-{}.service", server_name);
         let out = tokio::process::Command::new("systemctl")
             .args(["status", &unit, "--no-pager"])
             .output()
@@ -399,7 +398,10 @@ async fn install_windows_task(
             "/TN",
             &task_name,
             "/TR",
-            &format!("\"{}\" start --daemon", bin),
+            // Il task parte con la cartella di lavoro di sistema: la directory
+            // del server va passata esplicitamente, altrimenti GSMM non trova
+            // la configurazione.
+            &format!("\"{}\" --dir \"{}\" start --daemon", bin, abs_dir.display()),
             "/SC",
             "ONSTART",
             "/RU",
