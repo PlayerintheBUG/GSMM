@@ -109,10 +109,28 @@ async fn install_systemd(
         .canonicalize()
         .unwrap_or_else(|_| server_dir.to_path_buf());
 
-    // Rileva l'utente corrente per il campo User=
-    let current_user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "root".to_string());
+    // Utente per il campo User=. Con `sudo gsmm service install` $USER vale
+    // "root": SUDO_USER è l'utente reale. Un server Minecraft non deve girare
+    // come root (un exploit di plugin/mod avrebbe accesso a tutta la macchina).
+    let current_user = std::env::var("SUDO_USER")
+        .ok()
+        .filter(|u| !u.is_empty() && u != "root")
+        .or_else(|| std::env::var("USER").ok())
+        .or_else(|| std::env::var("LOGNAME").ok())
+        .unwrap_or_else(|| "root".to_string());
+    if current_user == "root" {
+        println!(
+            "{}",
+            "⚠️  Il servizio girerà come root: sconsigliato. Crea un utente dedicato (es. 'minecraft') e reinstalla il servizio da quell'utente con sudo.".yellow()
+        );
+    }
+    // systemd deve concedere a GSMM il tempo di salvare: attesa di stop del
+    // server + margine per SIGTERM e chiusura.
+    let stop_timeout = crate::core::config::ServerConfig::load_from_dir(server_dir)
+        .await
+        .map(|c| c.stop_timeout_secs)
+        .unwrap_or(crate::core::config::DEFAULT_STOP_TIMEOUT_SECS)
+        + 30;
 
     // systemd accetta le doppie virgolette in ExecStart: indispensabile per
     // percorsi con spazi (es. /opt/My Servers/gsmm).
@@ -136,6 +154,11 @@ async fn install_systemd(
          RestartSec=10\n\
          # 143 = JVM terminata via SIGTERM (arresto esterno volontario)\n\
          SuccessExitStatus=143\n\
+         # SIGTERM solo a GSMM: è lui a fermare il server con `stop` e ad\n\
+         # attendere il salvataggio (KillMode=control-group lo manderebbe\n\
+         # anche alla JVM, in parallelo).\n\
+         KillMode=mixed\n\
+         TimeoutStopSec={stop_timeout}\n\
          StandardOutput=journal\n\
          StandardError=journal\n\
          \n\
@@ -145,6 +168,7 @@ async fn install_systemd(
         user = current_user,
         dir = abs_dir.display(),
         quoted_bin = quoted_bin,
+        stop_timeout = stop_timeout,
     );
 
     // Prova a scrivere direttamente il file di sistema

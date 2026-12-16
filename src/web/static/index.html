@@ -352,7 +352,7 @@
     <div class="content">
       <div class="tabs" id="tabs-bar">
         <div class="tab active" data-tab="console" onclick="switchTab('console')">🖥 Console</div>
-        <div class="tab" data-tab="mods" onclick="switchTab('mods')">📦 Mod</div>
+        <div class="tab" data-tab="mods" onclick="switchTab('mods')">📦 Mod / Plugin</div>
         <div class="tab" data-tab="network" onclick="switchTab('network')">🌐 Rete</div>
         <div class="tab" data-tab="settings" onclick="switchTab('settings')">⚙ Impostazioni</div>
         <div class="tab" data-tab="guida" onclick="switchTab('guida')">📖 Guida</div>
@@ -419,7 +419,7 @@
             <div class="mod-results" id="mod-results"></div>
           </div>
           <div class="mods-installed-panel">
-            <h3>Mod installate in mods/</h3>
+            <h3>Mod / plugin installati (mods/ o plugins/)</h3>
             <div class="installed-mods-list" id="installed-mods"></div>
           </div>
         </div>
@@ -489,6 +489,14 @@
             <div class="settings-row">
               <label>Backup prima</label>
               <input type="checkbox" id="upg-backup" checked style="width:auto;flex:none">
+            </div>
+            <div class="settings-row">
+              <label title="Minecraft non supporta il downgrade dei mondi: usalo solo con un backup della vecchia versione">Consenti downgrade (rischioso)</label>
+              <input type="checkbox" id="upg-downgrade" style="width:auto;flex:none">
+            </div>
+            <div class="settings-row">
+              <label title="Procede anche se alcune mod/plugin non hanno una versione compatibile">Ignora mod incompatibili</label>
+              <input type="checkbox" id="upg-ignore" style="width:auto;flex:none">
             </div>
             <div class="settings-row">
               <button class="btn btn-accent" onclick="upgradeServer()">Aggiorna</button>
@@ -571,7 +579,7 @@
             <div class="faq-item"><div class="faq-q">Chiudo il browser: il server si spegne?</div><div class="faq-a">No. La Web UI è solo un telecomando: il server continua a girare. Per spegnarlo davvero usa <b>■ Ferma</b> qui nella UI, oppure <code>gsmm stop</code> nel terminale.</div></div>
             <div class="faq-item"><div class="faq-q">Come faccio a far girare il server senza lasciare un terminale aperto?</div><div class="faq-a">Avvialo in modalità servizio: <code>gsmm start --daemon</code> (gira in background con auto-restart se si blocca) oppure <code>gsmm service install</code> per farlo partire automaticamente all'accensione della macchina (systemd/launchd/Task Scheduler).</div></div>
             <div class="faq-item"><div class="faq-q">Gli amici non riescono a connettersi</div><div class="faq-a">Apri la tab 🌐 Rete: se "Stato server locale" è attivo ma l'IP pubblico non funziona, quasi sempre serve configurare il <b>port forwarding</b> sul router (la diagnostica ti mostra i passi). In LAN invece basta l'IP locale.</div></div>
-            <div class="faq-item"><div class="faq-q">Dove sono i file del mio server?</div><div class="faq-a">Nella cartella del server: <code>world/</code> è il mondo, <code>mods/</code> le mod, <code>backups/</code> i backup, <code>.gsmm.json</code> la configurazione GSMM.</div></div>
+            <div class="faq-item"><div class="faq-q">Dove sono i file del mio server?</div><div class="faq-a">Nella cartella del server: <code>world/</code> è il mondo, <code>mods/</code> le mod (o <code>plugins/</code> su Paper/Purpur), <code>backups/</code> i backup, <code>.gsmm.json</code> la configurazione GSMM.</div></div>
             <div class="faq-item"><div class="faq-q">Installare una mod rompe il server?</div><div class="faq-a">Il backup non riguarda le mod: prima di aggiungerne molte, è prudente fermare il server e copiare la cartella <code>mods/</code>. Se una mod dà problemi, rimuovila dalla tab 📦 Mod e riavvia.</div></div>
           </div>
 
@@ -724,7 +732,7 @@ function renderServerList() {
   for (const s of serverList) {
     const item = document.createElement('div');
     item.className = 'server-item' + (s.name === currentServer ? ' active' : '');
-    const ramInfo = (s.running && s.memory_mb) ? ` • ${s.memory_mb}MB` : '';
+    const ramInfo = s.external ? ' • gestito altrove' : ((s.running && s.memory_mb) ? ` • ${s.memory_mb}MB` : '');
     item.innerHTML = `
       <div class="server-dot ${s.running ? 'online' : 'offline'}"></div>
       <div class="server-info">
@@ -898,7 +906,13 @@ function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const serverParam = currentServer ? `?server=${encodeURIComponent(currentServer)}` : '';
   ws = new WebSocket(`${proto}://${location.host}/ws${serverParam}`);
-  ws.onopen = () => { wsAttempts = 0; ws.send(JSON.stringify({ token: TOKEN })); };
+  ws.onopen = () => {
+    wsAttempts = 0;
+    // Il server rimanda le ultime righe (scrollback): svuota per non duplicarle
+    const log = document.getElementById('console-log');
+    if (log) log.querySelectorAll('.line').forEach(n => n.remove());
+    ws.send(JSON.stringify({ token: TOKEN }));
+  };
   ws.onmessage = e => {
     // Il server invia un JSON di errore e chiude se l'auth fallisce
     if (e.data.startsWith('{"error"')) {
@@ -1000,8 +1014,10 @@ async function upgradeServer() {
   if (!version) { toast('Inserisci la versione di destinazione', 'err'); return; }
   const loader = document.getElementById('upg-loader').value || null;
   const backup = document.getElementById('upg-backup').checked;
+  const allow_downgrade = document.getElementById('upg-downgrade').checked;
+  const ignore_incompatible = document.getElementById('upg-ignore').checked;
   toast('Aggiornamento in corso...', 'ok');
-  const r = await api('POST', '/api/server/upgrade', { version, loader, backup, server: currentServer });
+  const r = await api('POST', '/api/server/upgrade', { version, loader, backup, allow_downgrade, ignore_incompatible, server: currentServer });
   const d = await r.json();
   toast(r.ok ? d.message : d.error, r.ok ? 'ok' : 'err');
   if (r.ok) loadConfig();

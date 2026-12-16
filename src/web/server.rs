@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::core::config::ServerConfig;
 use crate::core::metrics::MetricsSample;
 use crate::core::process::ServerManager;
-use crate::downloader::modrinth::ModrinthClient;
+use crate::downloader::modrinth::{resolve_installed_file, InstallTarget, ModrinthClient};
 use crate::network::port_check::{generate_diagnostics_report, ServerCheckReport};
 use crate::registry::Registry;
 
@@ -55,6 +55,9 @@ pub struct AppState {
     session: Arc<Mutex<Option<SessionState>>>,
     /// Manager dei server, chiave = percorso canonico della directory
     managers: Arc<RwLock<HashMap<PathBuf, Arc<ServerManager>>>>,
+    /// Segnale di arresto della Web UI: chiude i WebSocket aperti, che
+    /// altrimenti terrebbero vivo il processo dopo Ctrl+C.
+    shutdown: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
@@ -123,6 +126,10 @@ struct UpgradeRequest {
     loader: Option<String>,
     backup: bool,
     #[serde(default)]
+    allow_downgrade: bool,
+    #[serde(default)]
+    ignore_incompatible: bool,
+    #[serde(default)]
     server: Option<String>,
 }
 
@@ -163,6 +170,9 @@ struct ServerListEntry {
     name: String,
     path: String,
     running: bool,
+    /// true se il server gira ma è gestito da un altro processo GSMM
+    /// (daemon/servizio): console e metriche non sono disponibili da qui.
+    external: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     mc_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,6 +264,16 @@ async fn check_and_refresh_session(state: &AppState, client_ip: &str) -> Result<
     }
 }
 
+/// Confronto a tempo costante: non rivela quanti caratteri iniziali del token
+/// sono corretti tramite il tempo di risposta.
+fn token_eq(provided: &str, expected: &str) -> bool {
+    let (a, b) = (provided.as_bytes(), expected.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 // ─── Middleware autenticazione ────────────────────────────────────────────────
 
 /// Middleware di autenticazione.
@@ -282,7 +302,7 @@ async fn auth_middleware(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    if provided != state.token.as_str() {
+    if !token_eq(provided, state.token.as_str()) {
         return api_error(
             StatusCode::UNAUTHORIZED,
             "Token non valido o mancante.".to_string(),
@@ -354,8 +374,11 @@ pub async fn start_web_server(
         token: Arc::new(token.clone()),
         session: Arc::new(Mutex::new(None)),
         managers: Arc::new(RwLock::new(HashMap::new())),
+        shutdown: Arc::new(tokio::sync::watch::channel(false).0),
     };
 
+    let managers = state.managers.clone();
+    let shutdown_tx = state.shutdown.clone();
     let app = build_router(state);
 
     // Accetta sia IP ('0.0.0.0') sia hostname ('localhost'): SocketAddr::parse
@@ -427,9 +450,54 @@ pub async fn start_web_server(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_all_servers(managers, shutdown_tx))
     .await?;
 
     Ok(())
+}
+
+/// Su Ctrl+C / SIGTERM: arresto graceful (con salvataggio) di tutti i server
+/// avviati da questa Web UI, invece di lasciarli morire col processo.
+async fn shutdown_all_servers(
+    managers: Arc<RwLock<HashMap<PathBuf, Arc<ServerManager>>>>,
+    shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+) {
+    wait_shutdown_signal().await;
+    let _ = shutdown_tx.send(true);
+    println!(
+        "{}",
+        "Arresto della Web UI: salvataggio e arresto dei server avviati da qui...".yellow()
+    );
+    let list: Vec<Arc<ServerManager>> = managers.read().await.values().cloned().collect();
+    let stops = list.into_iter().map(|m| async move {
+        if m.is_running().await {
+            let _ = m.stop().await;
+        }
+    });
+    futures_util::future::join_all(stops).await;
+    println!("{}", "✓ Server arrestati.".green());
+}
+
+async fn wait_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = term.recv() => {},
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn host_is_local(host: &str) -> bool {
@@ -476,7 +544,7 @@ async fn login_handler(
     axum::extract::ConnectInfo(addr): axum::extract::ConnectInfo<SocketAddr>,
     Json(payload): Json<LoginPayload>,
 ) -> Json<LoginResponse> {
-    if payload.token != *state.token {
+    if !token_eq(&payload.token, &state.token) {
         return Json(LoginResponse {
             ok: false,
             message: "Token non valido.".to_string(),
@@ -576,7 +644,7 @@ async fn handle_socket(
     let first = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
     let token_ok = match first {
         Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<WsAuthPayload>(&text)
-            .map(|p| p.token == *state.token)
+            .map(|p| token_eq(&p.token, &state.token))
             .unwrap_or(false),
         _ => false,
     };
@@ -612,11 +680,29 @@ async fn handle_socket(
             return;
         }
     };
-    let _ = dir;
 
+    // Iscrizione PRIMA di leggere lo scrollback: nessuna riga persa nel mezzo
+    // (al più qualche duplicato, innocuo).
     let mut rx = manager.subscribe_logs();
+    let backlog = manager.log_backlog();
     let (mut sender, mut receiver) = socket.split();
+    for line in backlog {
+        if sender.send(Message::Text(line)).await.is_err() {
+            return;
+        }
+    }
+    if !manager.is_running().await {
+        if let Some(pid) = crate::core::process::running_java_pid(&dir) {
+            let _ = sender
+                .send(Message::Text(format!(
+                    "ℹ Server in esecuzione in un altro processo GSMM (PID {}): la console live è disponibile solo lì. Puoi comunque arrestarlo da qui.",
+                    pid
+                )))
+                .await;
+        }
+    }
 
+    let mut shutdown_rx = state.shutdown.subscribe();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -635,6 +721,11 @@ async fn handle_socket(
                     }
                     Err(_) => break,
                 }
+            }
+            _ = shutdown_rx.changed() => {
+                let _ = sender.send(Message::Text("ℹ Web UI in arresto.".to_string())).await;
+                let _ = sender.send(Message::Close(None)).await;
+                break;
             }
             _ = ping_interval.tick() => {
                 if sender.send(Message::Ping(Vec::new())).await.is_err() {
@@ -682,10 +773,12 @@ async fn list_servers(State(state): State<AppState>) -> Json<Vec<ServerListEntry
             }
             None => (false, None),
         };
+        let external = !running && crate::core::process::running_java_pid(dir).is_some();
         entries.push(ServerListEntry {
             name,
             path: dir.to_string_lossy().to_string(),
-            running,
+            running: running || external,
+            external,
             mc_version: cfg.as_ref().map(|c| c.mc_version.clone()),
             loader: cfg.as_ref().map(|c| c.loader.to_string()),
             memory_mb: stats.as_ref().map(|s| s.memory_mb),
@@ -714,10 +807,13 @@ async fn list_servers(State(state): State<AppState>) -> Json<Vec<ServerListEntry
             }
             None => (false, None),
         };
+        let external =
+            !running && crate::core::process::running_java_pid(&server_entry.path).is_some();
         entries.push(ServerListEntry {
             name: server_entry.name.clone(),
             path: server_entry.path.to_string_lossy().to_string(),
-            running,
+            running: running || external,
+            external,
             mc_version: cfg.as_ref().map(|c| c.mc_version.clone()),
             loader: cfg.as_ref().map(|c| c.loader.to_string()),
             memory_mb: stats.as_ref().map(|s| s.memory_mb),
@@ -796,7 +892,9 @@ async fn get_status(
     Query(params): Query<ServerQuery>,
 ) -> Json<StatusResponse> {
     let running = match resolve_manager(&state, params.server.as_deref()).await {
-        Ok((_, manager)) => manager.is_running().await,
+        Ok((dir, manager)) => {
+            manager.is_running().await || crate::core::process::running_java_pid(&dir).is_some()
+        }
         Err(_) => false,
     };
     Json(StatusResponse { running })
@@ -830,14 +928,7 @@ async fn get_stats_history(
     Json(history)
 }
 
-/// Normalizza la RAM richiesta: minimo 512 MB, Xms sempre <= Xmx
-/// (prima `ram_min = max(1024, r/2)` poteva superare `ram_max` per r < 2048,
-/// producendo una JVM che non parte: "Initial heap size larger than maximum").
-fn normalize_ram(max_mb: u32) -> (u32, u32) {
-    let max = max_mb.max(512);
-    let min = ((max / 2).max(1024)).min(max);
-    (min, max)
-}
+use crate::core::config::normalize_ram;
 
 async fn start_server(
     State(state): State<AppState>,
@@ -848,6 +939,18 @@ async fn start_server(
     let mut config = ServerConfig::load_from_dir(&dir)
         .await
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    if !manager.is_running().await {
+        if let Some(pid) = crate::core::process::running_java_pid(&dir) {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                format!(
+                    "Il server è già in esecuzione in un altro processo GSMM (PID {}).",
+                    pid
+                ),
+            ));
+        }
+    }
 
     // RAM temporanea per questo avvio (come 'gsmm start --ram')
     if let Some(r) = payload.ram {
@@ -872,11 +975,27 @@ async fn stop_server(
         .get("server")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let (_, manager) = resolve_manager(&state, server_name.as_deref()).await?;
-    manager
-        .stop()
-        .await
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (dir, manager) = resolve_manager(&state, server_name.as_deref()).await?;
+    if manager.is_running().await {
+        manager
+            .stop()
+            .await
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    } else if crate::core::process::running_java_pid(&dir).is_some() {
+        // Server gestito da un altro processo (daemon/servizio): RCON o SIGTERM
+        let timeout = ServerConfig::load_from_dir(&dir)
+            .await
+            .map(|c| c.stop_timeout_secs)
+            .unwrap_or(crate::core::config::DEFAULT_STOP_TIMEOUT_SECS);
+        crate::core::process::stop_external(&dir, timeout, false)
+            .await
+            .map_err(|e| api_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    } else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Il server non è in esecuzione!".to_string(),
+        ));
+    }
     Ok(Json(StatusResponse { running: false }))
 }
 
@@ -894,18 +1013,22 @@ async fn send_command(
 
 // ─── Mods ─────────────────────────────────────────────────────────────────────
 
+/// Target Modrinth (mods/ o plugins/) del server richiesto.
+async fn server_target(dir: &Path) -> Result<InstallTarget, ApiError> {
+    let config = ServerConfig::load_from_dir(dir)
+        .await
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    InstallTarget::for_server(dir, &config.mc_version, &config.loader)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e.to_string()))
+}
+
 async fn search_mods(
     State(state): State<AppState>,
     Query(params): Query<SearchQuery>,
 ) -> Result<Json<Vec<crate::downloader::modrinth::ModrinthSearchHit>>, ApiError> {
     let (dir, _) = resolve_manager(&state, params.server.as_deref()).await?;
-    let config = ServerConfig::load_from_dir(&dir).await.ok();
-    let mc_ver = config.as_ref().map(|c| c.mc_version.as_str());
-    let loader_str = config.as_ref().map(|c| c.loader.to_string());
-    let loader_ref = loader_str.as_deref();
-
-    let modrinth = ModrinthClient::new();
-    match modrinth.search_mods(&params.q, mc_ver, loader_ref, 8).await {
+    let target = server_target(&dir).await?;
+    match ModrinthClient::new().search(&params.q, &target, 8).await {
         Ok(hits) => Ok(Json(hits)),
         Err(e) => Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
@@ -916,23 +1039,10 @@ async fn install_mod(
     Json(payload): Json<ModPayload>,
 ) -> Result<Json<Vec<String>>, ApiError> {
     let (dir, _) = resolve_manager(&state, payload.server.as_deref()).await?;
-    let config = ServerConfig::load_from_dir(&dir)
-        .await
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    let loader_str = config.loader.to_string().to_lowercase();
-    let mods_dir = dir.join("mods");
-    let modrinth = ModrinthClient::new();
+    let target = server_target(&dir).await?;
     let mut installed = HashSet::new();
-
-    match modrinth
-        .install_mod_with_dependencies(
-            &payload.slug,
-            &config.mc_version,
-            &loader_str,
-            &mods_dir,
-            &mut installed,
-        )
+    match ModrinthClient::new()
+        .install_mod_with_dependencies(&payload.slug, &target, &mut installed)
         .await
     {
         Ok(files) => Ok(Json(files)),
@@ -945,8 +1055,11 @@ async fn list_mods(
     Query(params): Query<ServerQuery>,
 ) -> Result<Json<Vec<String>>, ApiError> {
     let (dir, _) = resolve_manager(&state, params.server.as_deref()).await?;
-    let mods_dir = dir.join("mods");
-    match ModrinthClient::list_installed_mods(&mods_dir).await {
+    // Vanilla: nessuna cartella di contenuti → lista vuota, non un errore
+    let Ok(target) = server_target(&dir).await else {
+        return Ok(Json(Vec::new()));
+    };
+    match ModrinthClient::list_installed_mods(&target.dir).await {
         Ok(list) => Ok(Json(list)),
         Err(e) => Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     }
@@ -957,26 +1070,16 @@ async fn remove_mod(
     Json(payload): Json<ModRemovePayload>,
 ) -> Result<StatusCode, ApiError> {
     let (dir, _) = resolve_manager(&state, payload.server.as_deref()).await?;
-    let mods_dir = dir.join("mods");
-    // Path traversal defense: il client potrebbe inviare "../server.jar" o
-    // "/etc/passwd" — considera SOLO il basename del file richiesto e verifica
-    // che il path risolto resti dentro mods/.
-    let safe_name = Path::new(payload.filename.trim())
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .filter(|n| n != ".." && !n.is_empty())
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Nome file non valido".to_string()))?;
-    let target = mods_dir.join(&safe_name);
-    let canon_target = match target.canonicalize() {
-        Ok(p) => p,
-        Err(_) => {
-            return Err(api_error(
-                StatusCode::NOT_FOUND,
-                "File non trovato".to_string(),
-            ))
-        }
-    };
-    let canon_dir = mods_dir
+    let target = server_target(&dir).await?;
+    // resolve_installed_file usa solo il basename: "../server.jar" o
+    // "/etc/passwd" non possono uscire dalla cartella mods/plugins.
+    let path = resolve_installed_file(&target.dir, &payload.filename)
+        .map_err(|e| api_error(StatusCode::NOT_FOUND, e.to_string()))?;
+    let canon_target = path
+        .canonicalize()
+        .map_err(|e| api_error(StatusCode::NOT_FOUND, e.to_string()))?;
+    let canon_dir = target
+        .dir
         .canonicalize()
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if !canon_target.starts_with(&canon_dir) {
@@ -985,7 +1088,9 @@ async fn remove_mod(
             "Percorso non consentito".to_string(),
         ));
     }
-    let _ = tokio::fs::remove_file(&canon_target).await;
+    tokio::fs::remove_file(&canon_target)
+        .await
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::OK)
 }
 
@@ -1030,7 +1135,11 @@ async fn upgrade_server(
         &dir,
         &payload.version,
         loader_enum,
-        payload.backup,
+        crate::cli::commands::UpgradeOptions {
+            backup: payload.backup,
+            allow_downgrade: payload.allow_downgrade,
+            ignore_incompatible: payload.ignore_incompatible,
+        },
     )
     .await
     {
@@ -1097,6 +1206,7 @@ mod tests {
             token: Arc::new(token.to_string()),
             session: Arc::new(Mutex::new(None)),
             managers: Arc::new(RwLock::new(HashMap::new())),
+            shutdown: Arc::new(tokio::sync::watch::channel(false).0),
         }
     }
 
@@ -1113,6 +1223,13 @@ mod tests {
             .unwrap();
         });
         addr
+    }
+
+    #[test]
+    fn token_compare() {
+        assert!(token_eq("abc", "abc"));
+        assert!(!token_eq("abd", "abc"));
+        assert!(!token_eq("ab", "abc"));
     }
 
     #[tokio::test]

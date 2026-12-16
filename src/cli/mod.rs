@@ -24,11 +24,11 @@ pub struct Cli {
 pub enum Commands {
     /// Inizializza e configura un nuovo server Minecraft
     Init {
-        /// Versione di Minecraft (es. 1.21.1)
+        /// Versione di Minecraft (es. 26.4 o 1.21.11; default: ultima release)
         #[arg(short = 'v', long)]
         version: Option<String>,
 
-        /// Loader (vanilla, paper, purpur, fabric, neoforge)
+        /// Loader (vanilla, paper, purpur, fabric, forge, neoforge)
         #[arg(short = 'l', long)]
         loader: Option<String>,
 
@@ -57,25 +57,38 @@ pub enum Commands {
         daemon: bool,
     },
 
-    /// Arresta il server (se gestito da GSMM in questa directory, via lock file)
-    Stop,
+    /// Arresta il server avviato da un altro processo GSMM (via RCON o SIGTERM)
+    Stop {
+        /// Solo Windows senza RCON: chiusura forzata (taskkill /F) SENZA salvataggio
+        #[arg(long)]
+        force: bool,
+    },
 
     /// Mostra lo stato del server e la configurazione
     Status,
 
     /// Aggiorna la versione o il modloader mantenendo intatto il mondo
     Upgrade {
-        /// Nuova versione di Minecraft (es. 1.21.4)
+        /// Nuova versione di Minecraft (es. 26.4)
         #[arg(short = 'v', long)]
         version: Option<String>,
 
-        /// Nuovo loader (vanilla, paper, fabric, neoforge, purpur)
+        /// Nuovo loader (vanilla, paper, purpur, fabric, forge, neoforge)
         #[arg(short = 'l', long)]
         loader: Option<String>,
 
-        /// Crea un backup del mondo prima di procedere
+        /// Crea un backup del mondo prima di procedere (default: true)
         #[arg(short = 'b', long)]
         backup: Option<bool>,
+
+        /// Consente di tornare a una versione precedente (Minecraft NON supporta
+        /// il downgrade dei mondi: usalo solo ripristinando un backup compatibile)
+        #[arg(long)]
+        allow_downgrade: bool,
+
+        /// Procede anche se alcune mod/plugin non hanno una versione compatibile
+        #[arg(long)]
+        ignore_incompatible: bool,
     },
 
     /// Backup del mondo e delle configurazioni (crea / elenca / ripristina)
@@ -99,8 +112,9 @@ pub enum Commands {
         #[arg(short, long, default_value = "8080")]
         port: u16,
 
-        /// Indirizzo di ascolto (default: 0.0.0.0; usa 127.0.0.1 per solo locale)
-        #[arg(short = 'H', long, default_value = "0.0.0.0")]
+        /// Indirizzo di ascolto (default: 127.0.0.1, solo questa macchina;
+        /// usa 0.0.0.0 per renderla raggiungibile dalla LAN — traffico in chiaro)
+        #[arg(short = 'H', long, default_value = "127.0.0.1")]
         host: String,
 
         /// Non aprire automaticamente il browser
@@ -115,6 +129,23 @@ pub enum Commands {
     /// Installa/rimuovi GSMM come servizio di sistema (systemd/launchd/Windows)
     #[command(subcommand)]
     Service(ServiceCommands),
+
+    /// RCON: comandi al server anche se avviato da un altro processo
+    #[command(subcommand)]
+    Rcon(RconCommands),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RconCommands {
+    /// Attiva RCON in server.properties con password casuale (riavvia il server)
+    Enable,
+
+    /// Esegue un comando Minecraft via RCON (es. gsmm rcon exec list)
+    Exec {
+        /// Comando da eseguire
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -197,7 +228,7 @@ pub enum ModCommands {
         limit: u32,
     },
 
-    /// Installa una o più mod da Modrinth
+    /// Installa una o più mod (o plugin, su Paper/Purpur) da Modrinth
     Add {
         /// Nome o slug della mod (es. 'lithium', 'sodium')
         slugs: Vec<String>,
@@ -206,9 +237,9 @@ pub enum ModCommands {
     /// Elenca le mod attualmente installate
     List,
 
-    /// Rimuove una mod installata
+    /// Rimuove una mod/plugin installato
     Remove {
-        /// Nome del file .jar o slug della mod
+        /// Nome del file .jar o slug (es. lithium)
         filename: String,
     },
 }

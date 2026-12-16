@@ -26,6 +26,39 @@ impl std::fmt::Display for LoaderType {
     }
 }
 
+impl LoaderType {
+    /// Cartella in cui vanno mod/plugin: `mods/` per i modloader, `plugins/`
+    /// per Paper/Purpur, nessuna per Vanilla.
+    pub fn content_dir(&self) -> Option<&'static str> {
+        match self {
+            LoaderType::Fabric | LoaderType::Forge | LoaderType::NeoForge => Some("mods"),
+            LoaderType::Paper | LoaderType::Purpur => Some("plugins"),
+            LoaderType::Vanilla => None,
+        }
+    }
+
+    /// Tipo di progetto Modrinth installabile ("mod" o "plugin").
+    pub fn modrinth_project_type(&self) -> &'static str {
+        match self {
+            LoaderType::Paper | LoaderType::Purpur => "plugin",
+            _ => "mod",
+        }
+    }
+
+    /// Loader Modrinth compatibili, in ordine di preferenza. Paper esegue
+    /// anche i plugin Spigot/Bukkit, Purpur anche quelli Paper.
+    pub fn modrinth_loaders(&self) -> Vec<&'static str> {
+        match self {
+            LoaderType::Vanilla => vec![],
+            LoaderType::Paper => vec!["paper", "spigot", "bukkit"],
+            LoaderType::Purpur => vec!["purpur", "paper", "spigot", "bukkit"],
+            LoaderType::Fabric => vec!["fabric"],
+            LoaderType::Forge => vec!["forge"],
+            LoaderType::NeoForge => vec!["neoforge"],
+        }
+    }
+}
+
 impl std::str::FromStr for LoaderType {
     type Err = anyhow::Error;
 
@@ -65,13 +98,32 @@ pub struct ServerConfig {
     /// URL webhook Discord per notifiche di avvio/arresto/crash (opzionale).
     #[serde(default)]
     pub discord_webhook_url: Option<String>,
+    /// Secondi concessi al server per salvare e uscire dopo `stop` prima di
+    /// passare a SIGTERM e infine al kill. I mondi grandi possono superare i 60 s.
+    #[serde(default = "default_stop_timeout")]
+    pub stop_timeout_secs: u64,
+}
+
+pub const DEFAULT_STOP_TIMEOUT_SECS: u64 = 90;
+
+/// Normalizza la RAM richiesta: minimo 512 MB e Xms sempre <= Xmx (con
+/// `max(1024, r/2)` per r < 1024 la JVM non partiva: "Initial heap size
+/// larger than maximum").
+pub fn normalize_ram(max_mb: u32) -> (u32, u32) {
+    let max = max_mb.max(512);
+    let min = ((max / 2).max(1024)).min(max);
+    (min, max)
+}
+
+fn default_stop_timeout() -> u64 {
+    DEFAULT_STOP_TIMEOUT_SECS
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             name: "Minecraft Server".to_string(),
-            mc_version: "1.21.1".to_string(),
+            mc_version: crate::core::mcversion::FALLBACK_MC_VERSION.to_string(),
             loader: LoaderType::Fabric,
             loader_version: None,
             server_jar: "server.jar".to_string(),
@@ -90,11 +142,85 @@ impl Default for ServerConfig {
             launch_args_file: None,
             auto_restart: false,
             discord_webhook_url: None,
+            stop_timeout_secs: DEFAULT_STOP_TIMEOUT_SECS,
         }
     }
 }
 
 pub const CONFIG_FILE_NAME: &str = ".gsmm.json";
+
+/// Legge server.properties come mappa chiave → valore (commenti esclusi).
+pub fn read_properties(dir: &Path) -> Result<std::collections::HashMap<String, String>> {
+    let path = dir.join("server.properties");
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("Impossibile leggere '{}'", path.display()))?;
+    Ok(content
+        .lines()
+        .map(str::trim_start)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('!'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.to_string()))
+        .collect())
+}
+
+/// Nome della cartella del mondo principale (`level-name`, default "world").
+pub fn level_name(dir: &Path) -> String {
+    read_properties(dir)
+        .ok()
+        .and_then(|p| p.get("level-name").cloned())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "world".to_string())
+}
+
+/// Porta RCON suggerita: porta di gioco + 10 (25565 → 25575, il default di
+/// Minecraft). Server diversi sulla stessa macchina non collidono.
+pub fn rcon_port_for(game_port: u16) -> u16 {
+    game_port.checked_add(10).unwrap_or(25575)
+}
+
+/// Aggiorna o aggiunge chiavi in server.properties lasciando intatto il resto.
+/// Restituisce true se il file è cambiato.
+pub async fn set_properties(dir: &Path, updates: &[(&str, String)]) -> Result<bool> {
+    let prop_path = dir.join("server.properties");
+    let content = if prop_path.exists() {
+        fs::read_to_string(&prop_path)
+            .await
+            .with_context(|| format!("Impossibile leggere '{}'", prop_path.display()))?
+    } else {
+        String::new()
+    };
+    let mut seen = vec![false; updates.len()];
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        let key = trimmed.split_once('=').map(|(k, _)| k.trim());
+        match key.and_then(|k| updates.iter().position(|(uk, _)| *uk == k)) {
+            Some(i) => {
+                let new_line = format!("{}={}", updates[i].0, updates[i].1);
+                if trimmed != new_line {
+                    changed = true;
+                }
+                out_lines.push(new_line);
+                seen[i] = true;
+            }
+            None => out_lines.push(line.to_string()),
+        }
+    }
+    for (i, (k, v)) in updates.iter().enumerate() {
+        if !seen[i] {
+            out_lines.push(format!("{}={}", k, v));
+            changed = true;
+        }
+    }
+    if changed {
+        let mut new_content = out_lines.join("\n");
+        new_content.push('\n');
+        atomic_write(&prop_path, &new_content).await?;
+    }
+    Ok(changed)
+}
 
 /// Scrittura atomica: scrive su un file temporaneo e poi rinomina.
 /// Un crash a metà scrittura non corrompe il file di destinazione.
@@ -151,8 +277,13 @@ impl ServerConfig {
     pub async fn ensure_server_properties(dir: &Path, port: u16, motd: &str) -> Result<()> {
         let prop_path = dir.join("server.properties");
         if !prop_path.exists() {
+            // RCON attivo con password casuale: permette a GSMM di arrestare e
+            // salvare il server anche da un altro processo (e su Windows, dove
+            // non esiste SIGTERM). La porta RCON NON va aperta sul router.
+            let rcon_port = rcon_port_for(port);
+            let rcon_pw = crate::core::rcon::random_password();
             let content = format!(
-                "server-port={port}\nquery.port={port}\nmotd={motd}\nonline-mode=true\nenable-rcon=false\nmax-players=20\nview-distance=10\nsimulation-distance=8\nsync-chunk-writes=true\n"
+                "server-port={port}\nquery.port={port}\nmotd={motd}\nonline-mode=true\nenable-rcon=true\nrcon.port={rcon_port}\nrcon.password={rcon_pw}\nbroadcast-rcon-to-ops=false\nmax-players=20\nview-distance=10\nsimulation-distance=8\nsync-chunk-writes=true\n"
             );
             fs::write(&prop_path, content)
                 .await
@@ -237,6 +368,54 @@ mod tests {
         assert!(!cfg.auto_restart);
         assert!(cfg.launch_args_file.is_none());
         assert!(cfg.discord_webhook_url.is_none());
+        assert_eq!(cfg.stop_timeout_secs, DEFAULT_STOP_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn properties_helpers() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("gsmm-test-p-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("server.properties"),
+                "#commento\nlevel-name=survival\nenable-rcon=false\n",
+            )
+            .unwrap();
+            assert_eq!(level_name(&dir), "survival");
+            let changed = set_properties(
+                &dir,
+                &[
+                    ("enable-rcon", "true".into()),
+                    ("rcon.port", "25575".into()),
+                ],
+            )
+            .await
+            .unwrap();
+            assert!(changed);
+            let p = read_properties(&dir).unwrap();
+            assert_eq!(p.get("enable-rcon").map(String::as_str), Some("true"));
+            assert_eq!(p.get("rcon.port").map(String::as_str), Some("25575"));
+            assert_eq!(p.get("level-name").map(String::as_str), Some("survival"));
+            assert_eq!(rcon_port_for(25566), 25576);
+            std::fs::remove_dir_all(&dir).ok();
+        });
+    }
+
+    #[test]
+    fn new_server_properties_enable_rcon() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("gsmm-test-np-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            ServerConfig::ensure_server_properties(&dir, 25565, "x")
+                .await
+                .unwrap();
+            let s = crate::core::rcon::RconSettings::from_server_dir(&dir).unwrap();
+            assert_eq!(s.port, 25575);
+            assert_eq!(s.password.len(), 32);
+            std::fs::remove_dir_all(&dir).ok();
+        });
     }
 
     #[test]
@@ -259,6 +438,7 @@ mod tests {
                 launch_args_file: Some("libraries/x/unix_args.txt".into()),
                 auto_restart: true,
                 discord_webhook_url: Some("https://discord.com/api/webhooks/x/y".into()),
+                stop_timeout_secs: 120,
             };
             config.save_to_dir(&dir).await.unwrap();
             let loaded = ServerConfig::load_from_dir(&dir).await.unwrap();

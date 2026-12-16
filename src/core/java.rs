@@ -10,31 +10,12 @@ pub struct JavaInfo {
     pub version_string: String,
 }
 
+/// Versione di Java consigliata per una versione di Minecraft (legacy 1.X.Y o 26.x+).
+/// Versioni non riconosciute (es. vecchi snapshot) → Java 25, il più recente richiesto.
 pub fn get_recommended_java_version(mc_version: &str) -> u32 {
-    let parts: Vec<&str> = mc_version.split('.').collect();
-    if parts.len() >= 2 {
-        if let Ok(minor) = parts[1].parse::<u32>() {
-            if minor < 17 {
-                return 8;
-            } else if minor < 20 {
-                return 17;
-            } else if minor == 20 {
-                // 1.20 - 1.20.4 use Java 17, 1.20.5+ use Java 21
-                if parts.len() >= 3 {
-                    if let Ok(patch) = parts[2].parse::<u32>() {
-                        if patch >= 5 {
-                            return 21;
-                        }
-                    }
-                }
-                return 17;
-            } else {
-                // 1.21+
-                return 21;
-            }
-        }
-    }
-    21
+    crate::core::mcversion::McVersion::parse(mc_version)
+        .map(|v| v.required_java())
+        .unwrap_or(25)
 }
 
 pub fn detect_java(custom_path: Option<&str>) -> Result<JavaInfo> {
@@ -46,7 +27,7 @@ pub fn detect_java(custom_path: Option<&str>) -> Result<JavaInfo> {
 
     if candidate_paths.is_empty() {
         anyhow::bail!(
-            "Nessun eseguibile Java trovato nel sistema! Installa un JDK (Java 17 o 21)."
+            "Nessun eseguibile Java trovato nel sistema! Installa un JDK (Java 21 o 25)."
         );
     }
 
@@ -87,42 +68,41 @@ pub fn detect_java_for_mc(custom_path: Option<&str>, mc_version: &str) -> Result
         );
     }
 
-    let mut best: Option<JavaInfo> = None;
+    // Candidati validi, senza duplicati (lo stesso JDK può comparire via
+    // JAVA_HOME, PATH e /usr/lib/jvm).
+    let mut valid: Vec<JavaInfo> = Vec::new();
     for path in &candidates {
-        match check_java_executable(path) {
-            Ok(info) => {
-                if info.major_version == recommended {
-                    println!(
-                        "{}",
-                        format!(
-                            "✓ Java {} ({}) selezionato per MC {} (richiesto Java {})",
-                            info.major_version, info.version_string, mc_version, recommended
-                        )
-                        .green()
-                    );
-                    return Ok(info);
-                }
-                let best_delta = best
-                    .as_ref()
-                    .map(|b| b.major_version.abs_diff(recommended))
-                    .unwrap_or(u32::MAX);
-                let delta = info.major_version.abs_diff(recommended);
-                // Tie-break: a parità di distanza vince il major più alto.
-                let better = delta < best_delta
-                    || (delta == best_delta
-                        && best
-                            .as_ref()
-                            .map(|b| info.major_version > b.major_version)
-                            .unwrap_or(false));
-                if better {
-                    best = Some(info);
-                }
+        if let Ok(info) = check_java_executable(path) {
+            if info.major_version == recommended {
+                println!(
+                    "{}",
+                    format!(
+                        "✓ Java {} ({}) selezionato per MC {} (richiesto Java {})",
+                        info.major_version, info.version_string, mc_version, recommended
+                    )
+                    .green()
+                );
+                return Ok(info);
             }
-            Err(_) => continue,
+            valid.push(info);
         }
     }
 
+    let best = pick_best_java(valid, recommended);
+
     match best {
+        Some(info) if info.major_version < recommended && recommended >= 17 => {
+            // Una JVM più vecchia di quella richiesta non avvia il server:
+            // meglio un errore chiaro ora che un UnsupportedClassVersionError poi.
+            anyhow::bail!(
+                "MC {} richiede Java {} ma il più recente trovato è Java {} ({}). Installa un JDK {} (es. Eclipse Temurin) o imposta 'java_path' in .gsmm.json.",
+                mc_version,
+                recommended,
+                info.major_version,
+                info.path.display(),
+                recommended
+            )
+        }
         Some(info) => {
             println!(
                 "{}",
@@ -140,6 +120,32 @@ pub fn detect_java_for_mc(custom_path: Option<&str>, mc_version: &str) -> Result
             candidates
         ),
     }
+}
+
+/// Sceglie il JDK migliore quando manca la major esatta.
+///
+/// Da Java 17 in su le JVM più recenti avviano senza problemi i server più
+/// vecchi, mentre una JVM più vecchia NON avvia mai un server più nuovo:
+/// si preferisce quindi la major più bassa tra quelle >= raccomandata.
+/// Per Java 8 (MC <= 1.16, Forge legacy) le JVM nuove rompono spesso i mod:
+/// lì si sceglie semplicemente la più vicina.
+fn pick_best_java(valid: Vec<JavaInfo>, recommended: u32) -> Option<JavaInfo> {
+    if recommended >= 17 {
+        if let Some(newer) = valid
+            .iter()
+            .filter(|j| j.major_version >= recommended)
+            .min_by_key(|j| j.major_version)
+        {
+            return Some(newer.clone());
+        }
+    }
+    valid.into_iter().min_by(|a, b| {
+        a.major_version
+            .abs_diff(recommended)
+            .cmp(&b.major_version.abs_diff(recommended))
+            // a parità di distanza vince la major più alta
+            .then(b.major_version.cmp(&a.major_version))
+    })
 }
 
 fn find_java_candidates() -> Vec<PathBuf> {
@@ -302,8 +308,12 @@ mod tests {
         assert_eq!(get_recommended_java_version("1.20.6"), 21);
         assert_eq!(get_recommended_java_version("1.21.1"), 21);
         assert_eq!(get_recommended_java_version("1.21.4"), 21);
-        // Versione malformata → default prudente
-        assert_eq!(get_recommended_java_version("banana"), 21);
+        // Nuovo schema ANNO.DROP: Java 25
+        assert_eq!(get_recommended_java_version("26.1"), 25);
+        assert_eq!(get_recommended_java_version("26.4"), 25);
+        assert_eq!(get_recommended_java_version("26.1.2"), 25);
+        // Versione malformata → Java più recente richiesto
+        assert_eq!(get_recommended_java_version("banana"), 25);
     }
 
     #[test]
@@ -321,6 +331,30 @@ mod tests {
             parse_java_version("java version \"1.8.0_291\"").unwrap(),
             (8, "1.8.0".to_string())
         );
+    }
+
+    fn ji(major: u32) -> JavaInfo {
+        JavaInfo {
+            path: PathBuf::from(format!("/jvm/{major}/bin/java")),
+            major_version: major,
+            version_string: major.to_string(),
+        }
+    }
+
+    #[test]
+    fn pick_best_prefers_newer_jvm_for_modern_mc() {
+        // MC 26.x (Java 25) con 21 e 26 installati: mai la 21
+        let best = pick_best_java(vec![ji(21), ji(26), ji(17)], 25).unwrap();
+        assert_eq!(best.major_version, 26);
+        // MC 1.21 (Java 21) con 17 e 25: la 25
+        let best = pick_best_java(vec![ji(17), ji(25)], 21).unwrap();
+        assert_eq!(best.major_version, 25);
+        // Solo JVM vecchie: la più vicina (con avviso a chi chiama)
+        let best = pick_best_java(vec![ji(8), ji(17)], 25).unwrap();
+        assert_eq!(best.major_version, 17);
+        // Java 8 richiesto: la più vicina
+        let best = pick_best_java(vec![ji(11), ji(21)], 8).unwrap();
+        assert_eq!(best.major_version, 11);
     }
 
     #[test]

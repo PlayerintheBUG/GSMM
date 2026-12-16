@@ -15,12 +15,77 @@ use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
-/// User-Agent canonico di GSMM (richiesto da Modrinth e buona prassi per tutte le API).
+/// URL di contatto del progetto, incluso nello User-Agent.
+pub const PROJECT_URL: &str = "https://github.com/PlayerintheBUG/GSMM";
+
+/// User-Agent canonico di GSMM. PaperMC (Fill v3) e Modrinth richiedono che
+/// identifichi il software E contenga un contatto (URL o email).
 pub fn user_agent() -> String {
-    format!(
-        "GSMM/{} (Minecraft Server Manager)",
-        env!("CARGO_PKG_VERSION")
-    )
+    format!("GSMM/{} (+{})", env!("CARGO_PKG_VERSION"), PROJECT_URL)
+}
+
+/// Scarica e installa il server per il loader richiesto. Unico punto usato da
+/// init, upgrade e dai wizard (prima la stessa `match` era copiata 4 volte).
+pub async fn install_loader(
+    loader: &crate::core::config::LoaderType,
+    mc_version: &str,
+    target_dir: &Path,
+    java_path: Option<&str>,
+) -> Result<ServerInstall> {
+    use crate::core::config::LoaderType;
+    match loader {
+        LoaderType::Vanilla => {
+            mojang::MojangClient::new()
+                .download_server(mc_version, target_dir)
+                .await
+        }
+        LoaderType::Paper => {
+            papermc::PaperClient::new("paper")
+                .download_latest_build(mc_version, target_dir)
+                .await
+        }
+        LoaderType::Purpur => {
+            purpur::PurpurClient::new()
+                .download_latest_build(mc_version, target_dir)
+                .await
+        }
+        LoaderType::Fabric => {
+            fabric::FabricClient::new()
+                .download_server(mc_version, target_dir)
+                .await
+        }
+        LoaderType::NeoForge => {
+            neoforge::NeoForgeClient::new()
+                .download_and_install(mc_version, target_dir, java_path)
+                .await
+        }
+        LoaderType::Forge => {
+            forge::ForgeClient::new()
+                .download_and_install(mc_version, target_dir, java_path)
+                .await
+        }
+    }
+}
+
+/// Ultima release di Minecraft dal manifest Mojang, con fallback costante
+/// se la rete non è disponibile.
+pub async fn latest_release_or_fallback() -> String {
+    match mojang::MojangClient::new().get_manifest().await {
+        Ok(m) => m.latest.release,
+        Err(_) => crate::core::mcversion::FALLBACK_MC_VERSION.to_string(),
+    }
+}
+
+/// true se il file inizia con la firma ZIP ("PK"): un jar valido la ha sempre.
+/// Usato quando l'API non fornisce un hash (es. Fabric), per non salvare
+/// come server.jar una pagina di errore HTML.
+pub fn looks_like_jar(path: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 2];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .map(|_| &buf == b"PK")
+        .unwrap_or(false)
 }
 
 /// Client HTTP condiviso: UA, timeout di connessione e timeout di lettura per-chunk.
@@ -183,6 +248,34 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex_encode(&hasher.finalize()))
 }
 
+/// Calcola l'hash SHA-512 di un file (Modrinth).
+pub fn sha512_file(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha512};
+    let mut file = std::fs::File::open(path).with_context(|| {
+        format!(
+            "Impossibile aprire '{}' per la verifica SHA-512",
+            path.display()
+        )
+    })?;
+    let mut hasher = Sha512::new();
+    std::io::copy(&mut file, &mut hasher).context("Lettura file per SHA-512 fallita")?;
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+/// Calcola l'hash MD5 di un file (l'unico fornito dall'API Purpur).
+pub fn md5_file(path: &Path) -> Result<String> {
+    use md5::{Digest, Md5};
+    let mut file = std::fs::File::open(path).with_context(|| {
+        format!(
+            "Impossibile aprire '{}' per la verifica MD5",
+            path.display()
+        )
+    })?;
+    let mut hasher = Md5::new();
+    std::io::copy(&mut file, &mut hasher).context("Lettura file per MD5 fallita")?;
+    Ok(hex_encode(&hasher.finalize()))
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -192,6 +285,8 @@ pub fn verify_hash(path: &Path, expected: &str, algo: &str) -> Result<()> {
     let actual = match algo {
         "sha1" => sha1_file(path)?,
         "sha256" => sha256_file(path)?,
+        "sha512" => sha512_file(path)?,
+        "md5" => md5_file(path)?,
         other => anyhow::bail!("Algoritmo di hash non supportato: {}", other),
     };
     if !actual.eq_ignore_ascii_case(expected) {
