@@ -309,6 +309,13 @@ async function loadLogFiles() {
   if (!archiveName) openLogFile(logFiles[0].name);
 }
 
+/** "18:02 → 19:30 · " (avvio → ultimo messaggio), con ripiego sull'ora del file. */
+function logTimes(f) {
+  const hm = s => s ? s.slice(0, 5) : '';
+  if (f.start) return `<span class="lf-time">${esc(hm(f.start))}${f.end && f.end !== f.start ? ' → ' + esc(hm(f.end)) : ''}</span> · `;
+  return f.modified ? esc(new Date(f.modified).toLocaleTimeString(LANG, { hour: '2-digit', minute: '2-digit' })) + ' · ' : '';
+}
+
 function renderLogFiles() {
   const el = $('log-file-list');
   let lastDay = '';
@@ -318,7 +325,7 @@ function renderLogFiles() {
     if (/^\d{4}-\d{2}/.test(day)) lastDay = day;
     return `${sep}<button class="lf-item${f.name === archiveName ? ' active' : ''}" data-name="${esc(f.name)}">
       <span class="lf-name">${esc(logLabel(f.name))}</span>
-      <span class="lf-meta">${f.modified ? esc(new Date(f.modified).toLocaleTimeString(LANG, { hour: '2-digit', minute: '2-digit' })) + ' · ' : ''}${esc(f.size_kb < 1024 ? Math.max(1, Math.round(f.size_kb)) + ' KB' : (f.size_kb / 1024).toFixed(1) + ' MB')}</span>
+      <span class="lf-meta">${logTimes(f)}${esc(f.size_kb < 1024 ? Math.max(1, Math.round(f.size_kb)) + ' KB' : (f.size_kb / 1024).toFixed(1) + ' MB')}</span>
     </button>`;
   }).join('');
   el.querySelectorAll('.lf-item').forEach(b => b.addEventListener('click', () => openLogFile(b.dataset.name)));
@@ -336,7 +343,8 @@ async function openLogFile(name, gotoLine) {
   d.lines.forEach((l, i) => frag.appendChild(makeLine(l, i + 1 + offset)));
   box.innerHTML = '';
   box.appendChild(frag);
-  $('archive-head').innerHTML = `<div><b>${esc(logLabel(name))}</b> <span class="mono">${esc(name)}</span></div>
+  const f = (logFiles || []).find(x => x.name === name);
+  $('archive-head').innerHTML = `<div><b>${esc(logLabel(name))}</b>${f && f.start ? ` <span class="ah-time">${esc(f.start.slice(0, 5))}${f.end ? ' → ' + esc(f.end.slice(0, 5)) : ''}</span>` : ''} <span class="mono">${esc(name)}</span></div>
     <span class="ah-meta">${esc(t('con.lines', { n: d.lines.length.toLocaleString(LANG) }))}${d.truncated ? ' · ' + esc(t('con.truncated')) : ''}</span>
     <button class="btn sm" onclick="downloadArchive()">${icon('download')}${esc(t('con.download'))}</button>`;
   updateCounts();

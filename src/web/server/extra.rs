@@ -406,6 +406,43 @@ pub(super) struct LogEntry {
     name: String,
     size_kb: f64,
     modified: Option<String>,
+    /// Ora del primo messaggio (avvio), "HH:MM:SS"
+    start: Option<String>,
+    /// Ora dell'ultimo messaggio (spegnimento o ultimo evento), "HH:MM:SS"
+    end: Option<String>,
+}
+
+/// Orario "HH:MM:SS" all'inizio di una riga di log ("[10:21:03] ..." o "[10:21:03 INFO]: ...").
+fn line_time(line: &str) -> Option<&str> {
+    let t = line.strip_prefix('[')?.get(..8)?;
+    let b = t.as_bytes();
+    (b[2] == b':' && b[5] == b':' && t.bytes().filter(u8::is_ascii_digit).count() == 6).then_some(t)
+}
+
+/// Prima e ultima ora presenti nel log, leggendolo riga per riga.
+fn log_time_span(path: &Path) -> (Option<String>, Option<String>) {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(path) else {
+        return (None, None);
+    };
+    let reader: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "gz") {
+        Box::new(std::io::BufReader::new(
+            flate2::read::GzDecoder::new(file).take(LOG_MAX_BYTES),
+        ))
+    } else {
+        Box::new(std::io::BufReader::new(file.take(LOG_MAX_BYTES)))
+    };
+    let (mut first, mut last) = (None, None);
+    for line in reader.split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        if let Some(t) = line_time(&line) {
+            if first.is_none() {
+                first = Some(t.to_string());
+            }
+            last = Some(t.to_string());
+        }
+    }
+    (first, last)
 }
 
 fn list_log_files(dir: &Path) -> Vec<(String, std::fs::Metadata)> {
@@ -455,10 +492,15 @@ pub(super) async fn list_logs(
     let out = tokio::task::spawn_blocking(move || {
         list_log_files(&dir)
             .into_iter()
-            .map(|(name, meta)| LogEntry {
-                size_kb: meta.len() as f64 / 1024.0,
-                modified: modified_rfc3339(&meta),
-                name,
+            .map(|(name, meta)| {
+                let (start, end) = log_time_span(&dir.join("logs").join(&name));
+                LogEntry {
+                    size_kb: meta.len() as f64 / 1024.0,
+                    modified: modified_rfc3339(&meta),
+                    start,
+                    end,
+                    name,
+                }
             })
             .collect::<Vec<_>>()
     })
@@ -697,6 +739,17 @@ mod tests {
         assert!(!is_valid_player("a b"));
         assert!(!is_valid_player("x;stop"));
         assert!(is_valid_player("Steve_99"));
+    }
+
+    #[test]
+    fn reads_line_times() {
+        assert_eq!(
+            line_time("[10:21:03] [Server thread/INFO]: x"),
+            Some("10:21:03")
+        );
+        assert_eq!(line_time("[10:21:03 INFO]: x"), Some("10:21:03"));
+        assert_eq!(line_time("\tat foo.Bar"), None);
+        assert_eq!(line_time("[Server] hi"), None);
     }
 
     #[test]
