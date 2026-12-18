@@ -359,7 +359,10 @@ fn build_router(state: AppState) -> Router {
         .route("/api/servers/create", post(extra::create_server))
         .route("/api/players", get(extra::get_players))
         .route("/api/players/action", post(extra::player_action))
-        .route("/api/properties", get(extra::get_properties).post(extra::set_properties))
+        .route(
+            "/api/properties",
+            get(extra::get_properties).post(extra::set_properties),
+        )
         .route("/api/backups", get(extra::list_backups))
         .route("/api/backups/restore", post(extra::restore_backup))
         .route("/api/backups/delete", post(extra::delete_backup))

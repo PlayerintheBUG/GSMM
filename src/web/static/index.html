@@ -244,28 +244,47 @@
     <!-- ── Console ── -->
     <section class="page fill" id="page-console">
       <div class="console-toolbar">
-        <div class="seg" id="log-filter">
-          <button class="active" data-f="all" data-i18n="con.f_all"></button>
-          <button data-f="warn" data-i18n="con.f_warn"></button>
-          <button data-f="error" data-i18n="con.f_error"></button>
+        <div class="seg" id="con-view">
+          <button class="active" data-v="live"><span class="live-dot"></span><span data-i18n="con.live"></span></button>
+          <button data-v="archive"><svg class="icon sm"><use href="#i-archive"/></svg><span data-i18n="con.archive"></span></button>
         </div>
-        <div class="input-group">
+        <div class="input-group con-search">
           <svg class="icon sm"><use href="#i-search"/></svg>
-          <input class="input" id="log-search" data-i18n-ph="con.search_ph" oninput="applyLogSearch()">
+          <input class="input" id="log-search" data-i18n-ph="con.search_ph" autocomplete="off">
+          <span class="search-count" id="search-count"></span>
         </div>
         <span class="grow"></span>
-        <label class="sb-row" style="font-size:12.5px"><span data-i18n="con.autoscroll"></span><span class="switch"><input type="checkbox" id="autoscroll" checked><span class="slider"></span></span></label>
-        <button class="btn sm" onclick="clearConsole()"><svg class="icon sm"><use href="#i-trash"/></svg><span data-i18n="con.clear"></span></button>
+        <label class="sb-row live-only" style="font-size:12.5px"><span data-i18n="con.autoscroll"></span><span class="switch"><input type="checkbox" id="autoscroll" checked><span class="slider"></span></span></label>
+        <button class="btn sm live-only" onclick="clearConsole()"><svg class="icon sm"><use href="#i-trash"/></svg><span data-i18n="con.clear"></span></button>
       </div>
-      <div class="console-log" id="console-log">
-        <div class="console-empty" id="console-empty" data-i18n-html="con.empty"></div>
+      <div class="filter-bar" id="log-filters"></div>
+      <div class="console-body">
+        <aside class="log-files" id="log-files">
+          <div class="lf-search">
+            <div class="input-group"><svg class="icon sm"><use href="#i-search"/></svg><input class="input" id="log-global-search" data-i18n-ph="con.search_all_ph" onkeydown="if(event.key==='Enter')searchAllLogs()"></div>
+            <button class="btn sm primary" onclick="searchAllLogs()" data-i18n="ui.search"></button>
+          </div>
+          <div class="lf-list" id="log-file-list"></div>
+        </aside>
+        <div class="console-main">
+          <div class="archive-head" id="archive-head"></div>
+          <div class="console-log" id="console-log"></div>
+          <div class="console-log hidden" id="archive-log"></div>
+        </div>
       </div>
-      <div class="console-input-row">
-        <span class="prompt">&gt;</span>
-        <input class="input" id="cmd-input" data-i18n-ph="con.input_ph" autocomplete="off" spellcheck="false">
-        <button class="btn primary" onclick="sendCmd()"><svg class="icon sm"><use href="#i-send"/></svg><span data-i18n="con.send"></span></button>
+      <div class="cmd-area live-only">
+        <div class="suggest hidden" id="suggest"></div>
+        <div class="console-input-row">
+          <span class="prompt">/</span>
+          <div class="cmd-wrap">
+            <div class="cmd-ghost" id="cmd-ghost" aria-hidden="true"></div>
+            <input class="input" id="cmd-input" data-i18n-ph="con.input_ph" autocomplete="off" spellcheck="false" autocapitalize="off">
+          </div>
+          <button class="btn primary" onclick="sendCmd()"><svg class="icon sm"><use href="#i-send"/></svg><span data-i18n="con.send"></span></button>
+        </div>
+        <div class="syntax-hint" id="syntax-hint"></div>
+        <div class="quick-cmds" id="quick-cmds"></div>
       </div>
-      <div class="quick-cmds" id="quick-cmds"></div>
     </section>
 
     <!-- ── Giocatori ── -->
@@ -541,5 +560,7 @@
 
 <script src="/js/i18n.js"></script>
 <script src="/js/app.js"></script>
+<script src="/js/commands.js"></script>
+<script src="/js/console.js"></script>
 </body>
 </html>

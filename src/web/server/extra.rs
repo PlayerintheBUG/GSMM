@@ -84,7 +84,10 @@ async fn run_server_command(
         ));
     }
     let mut rx = manager.subscribe_logs();
-    manager.send_command(cmd).await.map_err(|e| bad(e.to_string()))?;
+    manager
+        .send_command(cmd)
+        .await
+        .map_err(|e| bad(e.to_string()))?;
     let Some(matcher) = expect else {
         return Ok(None);
     };
@@ -166,7 +169,10 @@ pub(super) async fn get_players(
     let (dir, manager) = resolve_manager(&state, params.server.as_deref()).await?;
     let props = crate::core::config::read_properties(&dir).unwrap_or_default();
     let mut resp = PlayersResponse {
-        whitelist_enabled: props.get("white-list").map(|v| v.trim() == "true").unwrap_or(false),
+        whitelist_enabled: props
+            .get("white-list")
+            .map(|v| v.trim() == "true")
+            .unwrap_or(false),
         whitelist: names_from_json(&dir, "whitelist.json"),
         ops: names_from_json(&dir, "ops.json"),
         banned: names_from_json(&dir, "banned-players.json"),
@@ -205,7 +211,9 @@ pub(super) async fn player_action(
     let name = p.player.trim();
     let needs_name = !matches!(p.action.as_str(), "whitelist_on" | "whitelist_off");
     if needs_name && !is_valid_player(name) {
-        return Err(bad("Nome giocatore non valido (lettere, cifre e _; max 16)."));
+        return Err(bad(
+            "Nome giocatore non valido (lettere, cifre e _; max 16).",
+        ));
     }
     let cmd = match p.action.as_str() {
         "op" => format!("op {name}"),
@@ -265,7 +273,8 @@ pub(super) async fn set_properties(
     let key_ok = |k: &str| {
         !k.is_empty()
             && k.len() <= 100
-            && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
     };
     let mut updates: Vec<(&str, String)> = Vec::new();
     for (k, v) in &p.updates {
@@ -277,7 +286,9 @@ pub(super) async fn set_properties(
         }
         // La porta è gestita da .gsmm.json e risincronizzata a ogni avvio
         if k == "server-port" || k == "query.port" {
-            return Err(bad("La porta si cambia dalle impostazioni GSMM, non da qui."));
+            return Err(bad(
+                "La porta si cambia dalle impostazioni GSMM, non da qui.",
+            ));
         }
         updates.push((k.as_str(), v.clone()));
     }
@@ -308,14 +319,20 @@ pub(super) async fn list_backups(
 ) -> Result<Json<Vec<BackupEntry>>, ApiError> {
     let (dir, _) = resolve_manager(&state, params.server.as_deref()).await?;
     let backups_dir = dir.join(crate::core::backup::BACKUPS_DIR_NAME);
-    let list = crate::core::backup::list_backups(&dir).await.map_err(internal)?;
+    let list = crate::core::backup::list_backups(&dir)
+        .await
+        .map_err(internal)?;
     let mut out: Vec<BackupEntry> = list
         .into_iter()
         .map(|(name, size_mb)| {
             let created = std::fs::metadata(backups_dir.join(&name))
                 .ok()
                 .and_then(|m| modified_rfc3339(&m));
-            BackupEntry { name, size_mb, created }
+            BackupEntry {
+                name,
+                size_mb,
+                created,
+            }
         })
         .collect();
     out.sort_by(|a, b| b.created.cmp(&a.created).then(b.name.cmp(&a.name)));
@@ -335,7 +352,10 @@ fn backup_path(dir: &Path, name: &str) -> Result<PathBuf, ApiError> {
     }
     let path = dir.join(crate::core::backup::BACKUPS_DIR_NAME).join(name);
     if !crate::core::backup::is_gsmm_backup(&path) || !path.is_file() {
-        return Err(api_error(StatusCode::NOT_FOUND, format!("Backup '{name}' non trovato.")));
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            format!("Backup '{name}' non trovato."),
+        ));
     }
     Ok(path)
 }
@@ -352,7 +372,9 @@ pub(super) async fn restore_backup(
     crate::core::backup::restore_world_backup(&dir, &path, true)
         .await
         .map_err(|e| bad(e.to_string()))?;
-    Ok(Json(MessageResponse { message: format!("Backup '{}' ripristinato.", p.name) }))
+    Ok(Json(MessageResponse {
+        message: format!("Backup '{}' ripristinato.", p.name),
+    }))
 }
 
 pub(super) async fn delete_backup(
@@ -362,7 +384,9 @@ pub(super) async fn delete_backup(
     let (dir, _) = resolve_manager(&state, p.server.as_deref()).await?;
     let path = backup_path(&dir, &p.name)?;
     tokio::fs::remove_file(&path).await.map_err(internal)?;
-    Ok(Json(MessageResponse { message: format!("Backup '{}' eliminato.", p.name) }))
+    Ok(Json(MessageResponse {
+        message: format!("Backup '{}' eliminato.", p.name),
+    }))
 }
 
 // ─── Log salvati (cartella logs/ di Minecraft) ─────────────────────────────
@@ -398,9 +422,10 @@ fn list_log_files(dir: &Path) -> Vec<(String, std::fs::Metadata)> {
         .collect();
     // Più recenti prima (latest.log è sempre il più recente)
     files.sort_by(|a, b| {
+        let latest = (b.0 == "latest.log").cmp(&(a.0 == "latest.log"));
         let ta = a.1.modified().ok();
         let tb = b.1.modified().ok();
-        tb.cmp(&ta).then(b.0.cmp(&a.0))
+        latest.then(tb.cmp(&ta)).then(b.0.cmp(&a.0))
     });
     files
 }
@@ -466,7 +491,10 @@ pub(super) async fn read_log(
     }
     let path = dir.join("logs").join(&q.name);
     if !path.is_file() {
-        return Err(api_error(StatusCode::NOT_FOUND, format!("Log '{}' non trovato.", q.name)));
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            format!("Log '{}' non trovato.", q.name),
+        ));
     }
     let mut lines = tokio::task::spawn_blocking(move || read_log_lines(&path))
         .await
@@ -476,7 +504,11 @@ pub(super) async fn read_log(
     if truncated {
         lines.drain(..lines.len() - LOG_MAX_LINES);
     }
-    Ok(Json(LogContent { name: q.name, lines, truncated }))
+    Ok(Json(LogContent {
+        name: q.name,
+        lines,
+        truncated,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -523,14 +555,26 @@ pub(super) async fn search_logs(
             files_scanned += 1;
             for (i, line) in lines.iter().enumerate() {
                 if line.to_lowercase().contains(&needle) {
-                    hits.push(LogHit { file: name.clone(), line_no: i + 1, text: line.clone() });
+                    hits.push(LogHit {
+                        file: name.clone(),
+                        line_no: i + 1,
+                        text: line.clone(),
+                    });
                     if hits.len() >= limit {
-                        return LogSearchResult { hits, files_scanned, truncated: true };
+                        return LogSearchResult {
+                            hits,
+                            files_scanned,
+                            truncated: true,
+                        };
                     }
                 }
             }
         }
-        LogSearchResult { hits, files_scanned, truncated: false }
+        LogSearchResult {
+            hits,
+            files_scanned,
+            truncated: false,
+        }
     })
     .await
     .map_err(internal)?;
@@ -560,31 +604,53 @@ pub(super) async fn create_server(
     let name = p.name.trim();
     if name.is_empty()
         || name.len() > 64
-        || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
     {
-        return Err(bad("Nome non valido: usa lettere, cifre, spazi, - e _ (max 64)."));
+        return Err(bad(
+            "Nome non valido: usa lettere, cifre, spazi, - e _ (max 64).",
+        ));
     }
     if !p.accept_eula {
-        return Err(bad("Devi accettare l'EULA di Minecraft per creare un server."));
+        return Err(bad(
+            "Devi accettare l'EULA di Minecraft per creare un server.",
+        ));
     }
     let path = PathBuf::from(p.path.trim());
     if !path.is_absolute() {
-        return Err(bad("Indica il percorso completo della cartella (es. /home/utente/server)."));
+        return Err(bad(
+            "Indica il percorso completo della cartella (es. /home/utente/server).",
+        ));
     }
     if path.join(crate::core::config::CONFIG_FILE_NAME).exists() {
-        return Err(bad("In questa cartella c'è già un server GSMM: usa \"Aggiungi server esistente\"."));
+        return Err(bad(
+            "In questa cartella c'è già un server GSMM: usa \"Aggiungi server esistente\".",
+        ));
     }
-    if path.is_dir() && std::fs::read_dir(&path).map(|mut d| d.next().is_some()).unwrap_or(false) {
-        return Err(bad("La cartella esiste e non è vuota: scegline una nuova o vuota."));
+    if path.is_dir()
+        && std::fs::read_dir(&path)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+    {
+        return Err(bad(
+            "La cartella esiste e non è vuota: scegline una nuova o vuota.",
+        ));
     }
-    if Registry::load().ok().is_some_and(|r| r.find_by_name(name).is_some()) {
+    if Registry::load()
+        .ok()
+        .is_some_and(|r| r.find_by_name(name).is_some())
+    {
         return Err(bad(format!("Esiste già un server chiamato '{name}'.")));
     }
     let port = p.port.unwrap_or(25565);
     if port < 1024 {
         return Err(bad("Usa una porta da 1024 in su (di solito 25565)."));
     }
-    let version = p.version.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let version = p
+        .version
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     crate::cli::commands::init_server_core(
         &path,
         name,
@@ -596,7 +662,9 @@ pub(super) async fn create_server(
     )
     .await
     .map_err(internal)?;
-    Ok(Json(MessageResponse { message: format!("Server '{name}' creato.") }))
+    Ok(Json(MessageResponse {
+        message: format!("Server '{name}' creato."),
+    }))
 }
 
 #[cfg(test)]
@@ -612,8 +680,7 @@ mod tests {
 
     #[test]
     fn parses_list_from_log_line_and_empty() {
-        let (n, m) =
-            parse_list("[10:00:00 INFO]: There are 0 of a max of 10 players online: ");
+        let (n, m) = parse_list("[10:00:00 INFO]: There are 0 of a max of 10 players online: ");
         assert!(n.is_empty());
         assert_eq!(m, Some(10));
         let (_, m) = parse_list("There are 1/8 players online:\nSteve");

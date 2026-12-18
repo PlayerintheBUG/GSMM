@@ -153,7 +153,12 @@ gsmm web --port 3000 --no-open --host 0.0.0.0
 * All'avvio viene stampato a terminale un **Token di sicurezza**.
 * Apri il browser, inserisci il token per autenticarti.
 * Accesso limitato a **1 solo dispositivo alla volta** (la sessione scade dopo 1 ora di inattività).
-* Dalla Web UI puoi controllare tutti i server registrati, vedere console live (con le ultime 500 righe), installare mod/plugin, monitorare le risorse con **grafico storico CPU/RAM** e aggiornare le impostazioni.
+* Dalla Web UI (italiano/inglese, 5 temi, adatta anche al telefono) puoi controllare tutti i server registrati e crearne di nuovi:
+  * **Panoramica** con stato, giocatori online, CPU/RAM, grafico storico e indirizzo da condividere.
+  * **Console** con filtri selezionabili (comandi, entrate/uscite, chat, progressi e morti, avvisi, errori), ricerca con evidenziazione, colori in stile Minecraft e **suggerimenti dei comandi** come in gioco (Tab per completare).
+  * **Log salvati**: consulta i log di ogni avvio (`logs/`, anche `.gz`) e cerca in tutti contemporaneamente.
+  * **Giocatori** (whitelist, operatori, kick/ban), **Backup** (lista, ripristino, eliminazione), **Proprietà del mondo** (`server.properties` con spiegazioni), mod/plugin da Modrinth, rete, RAM e aggiornamenti.
+  * **Modalità esperto** per mostrare le opzioni avanzate.
 * I server avviati da un altro processo (daemon/servizio) compaiono come "gestito altrove": puoi arrestarli, ma console e metriche sono disponibili solo nel processo che li gestisce.
 * Chiudendo la Web UI (Ctrl+C) i server avviati da lì vengono arrestati salvando il mondo.
 

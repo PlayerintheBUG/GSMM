@@ -18,8 +18,6 @@ let props = {};             // server.properties caricato
 let propsDirty = {};        // modifiche non salvate
 let lastDiag = null;
 let ws = null, wsIntentionalClose = false, wsAttempts = 0;
-const cmdHistory = []; let cmdHistoryPos = -1;
-const CONSOLE_MAX_LINES = 2000;
 
 // ── Utilità ──────────────────────────────────────────────────────────
 const $ = id => document.getElementById(id);
@@ -253,8 +251,7 @@ function selectServer(name) {
   const s = serverList.find(x => x.name === name);
   isRunning = !!(s && s.running);
   serverConfig = null; players = null; props = {}; propsDirty = {}; lastDiag = null; lastStats = null; lastHistory = null;
-  $('console-log').innerHTML = `<div class="console-empty" id="console-empty">${t('con.empty')}</div>`;
-  $('mini-console').innerHTML = '';
+  resetConsole();
   $('mod-results').innerHTML = emptyState('search', t('mods.search_hint_t'), t('mods.search_hint_d'));
   renderServerList();
   renderAll();
@@ -435,109 +432,7 @@ function drawChart(samples) {
   ctx.fillText('100%', w - 34, top + 10);
 }
 
-// ── Console (WebSocket) ──────────────────────────────────────────────
-function connectWS() {
-  if (ws) { wsIntentionalClose = true; ws.close(); }
-  if (!TOKEN || !currentServer) return;
-  wsIntentionalClose = false;
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(`${proto}://${location.host}/ws?${qs()}`);
-  ws.onopen = () => {
-    wsAttempts = 0;
-    $('console-log').querySelectorAll('.line').forEach(n => n.remove());
-    $('mini-console').innerHTML = '';
-    ws.send(JSON.stringify({ token: TOKEN }));
-  };
-  ws.onmessage = e => {
-    if (typeof e.data === 'string' && e.data.startsWith('{"error"')) {
-      try { toast(JSON.parse(e.data).error, 'err'); } catch (_) {}
-      wsIntentionalClose = true; return;
-    }
-    appendLog(e.data);
-  };
-  ws.onclose = () => {
-    if (wsIntentionalClose || !TOKEN) return;
-    wsAttempts++;
-    setTimeout(() => { if (!wsIntentionalClose && TOKEN) connectWS(); }, Math.min(30000, 3000 * wsAttempts));
-  };
-}
-
-function classifyLine(line) {
-  const l = line.toLowerCase();
-  if (l.includes('error') || l.includes('exception') || l.includes('severe')) return 'error';
-  if (l.includes('warn')) return 'warn';
-  if (l.includes('joined the game') || l.includes('left the game')) return 'join';
-  if (line.startsWith('> ')) return 'cmd';
-  return '';
-}
-
-function appendLog(line) {
-  const empty = $('console-empty'); if (empty) empty.remove();
-  const cls = classifyLine(line);
-  const log = $('console-log');
-  const div = document.createElement('div');
-  div.className = 'line' + (cls ? ' ' + cls : '');
-  div.textContent = line;
-  const q = $('log-search').value.trim().toLowerCase();
-  if (q && !line.toLowerCase().includes(q)) div.classList.add('nomatch');
-  log.appendChild(div);
-  while (log.childElementCount > CONSOLE_MAX_LINES) log.removeChild(log.firstElementChild);
-  if ($('autoscroll').checked) log.scrollTop = log.scrollHeight;
-  // Mini console della panoramica: ultime 40 righe
-  const mini = $('mini-console');
-  if (mini.firstElementChild && !mini.firstElementChild.classList.contains('line')) mini.innerHTML = '';
-  const m = div.cloneNode(true); m.classList.remove('nomatch');
-  mini.appendChild(m);
-  while (mini.childElementCount > 40) mini.removeChild(mini.firstElementChild);
-  mini.scrollTop = mini.scrollHeight;
-  // Un giocatore entra/esce: aggiorna l'elenco
-  if (cls === 'join') { clearTimeout(appendLog._pl); appendLog._pl = setTimeout(() => loadPlayers(true), 800); }
-}
-
-document.querySelectorAll('#log-filter button').forEach(b => b.addEventListener('click', () => {
-  document.querySelectorAll('#log-filter button').forEach(x => x.classList.toggle('active', x === b));
-  const log = $('console-log');
-  log.classList.remove('f-warn', 'f-error');
-  if (b.dataset.f !== 'all') log.classList.add('f-' + b.dataset.f);
-}));
-function applyLogSearch() {
-  const q = $('log-search').value.trim().toLowerCase();
-  $('console-log').querySelectorAll('.line').forEach(l => l.classList.toggle('nomatch', !!q && !l.textContent.toLowerCase().includes(q)));
-}
-function clearConsole() {
-  $('console-log').querySelectorAll('.line').forEach(n => n.remove());
-}
-
-async function sendCmd(cmdArg) {
-  const input = $('cmd-input');
-  const cmd = (cmdArg ?? input.value).trim().replace(/^\//, '');
-  if (!cmd) return;
-  if (cmdArg === undefined) { input.value = ''; cmdHistory.push(cmd); cmdHistoryPos = cmdHistory.length; }
-  const r = await apiJson('POST', '/api/command', { command: cmd, server: currentServer });
-  return r;
-}
-$('cmd-input').addEventListener('keydown', e => {
-  if (e.key === 'Enter') sendCmd();
-  else if (e.key === 'ArrowUp' && cmdHistory.length) { cmdHistoryPos = Math.max(0, cmdHistoryPos - 1); e.target.value = cmdHistory[cmdHistoryPos]; e.preventDefault(); }
-  else if (e.key === 'ArrowDown' && cmdHistory.length) { cmdHistoryPos = Math.min(cmdHistory.length, cmdHistoryPos + 1); e.target.value = cmdHistory[cmdHistoryPos] || ''; e.preventDefault(); }
-});
-
-function renderQuickCmds() {
-  const cmds = [
-    ['users', 'con.q_list', () => sendCmd('list')],
-    ['zap', 'con.q_day', () => sendCmd('time set day')],
-    ['globe', 'con.q_clear', () => sendCmd('weather clear')],
-    ['save', 'con.q_save', () => sendCmd('save-all')],
-    ['send', 'con.q_say', () => { const m = prompt(t('con.say_prompt')); if (m) sendCmd('say ' + m); }],
-  ];
-  const el = $('quick-cmds');
-  el.innerHTML = '';
-  cmds.forEach(([ic, key, fn]) => {
-    const b = document.createElement('button');
-    b.className = 'chip'; b.innerHTML = icon(ic) + esc(t(key)); b.onclick = fn;
-    el.appendChild(b);
-  });
-}
+// ── Console: vedi js/console.js ──────────────────────────────────────
 
 // ── Avvio / arresto / backup ─────────────────────────────────────────
 async function startServer() {
@@ -913,7 +808,7 @@ async function addServer() {
 }
 
 // ── Avvio ────────────────────────────────────────────────────────────
-(function init() {
+function init() {
   let theme = 'dark', lang = null, expert = false;
   try {
     theme = localStorage.getItem(LS.theme) || 'dark';
@@ -928,4 +823,5 @@ async function addServer() {
   setExpert(expert);
   renderAll();
   $('mod-results').innerHTML = emptyState('search', t('mods.search_hint_t'), t('mods.search_hint_d'));
-})();
+}
+window.addEventListener('DOMContentLoaded', init);

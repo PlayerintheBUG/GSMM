@@ -1030,7 +1030,11 @@ pub async fn init_server_core(
         let _ = reg.register(server_name, server_dir);
         println!(
             "{}",
-            format!("✓ Server '{}' registrato nel registro globale.", server_name).cyan()
+            format!(
+                "✓ Server '{}' registrato nel registro globale.",
+                server_name
+            )
+            .cyan()
         );
     }
     Ok(config)

@@ -304,31 +304,106 @@ body[data-theme="contrast"] .logo { color: #000; }
 /* ── Console ──────────────────────────────────────────────────────── */
 .console-toolbar { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--surface); flex-wrap: wrap; }
 .seg { display: inline-flex; background: var(--surface2); border: 1px solid var(--border); border-radius: 9px; padding: 2px; }
-.seg button { border: none; background: none; padding: 5px 11px; border-radius: 7px; cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text2); }
+.seg button { border: none; background: none; padding: 5px 11px; border-radius: 7px; cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text2); display: inline-flex; align-items: center; gap: 6px; }
 .seg button.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.2); }
-.console-toolbar .input-group { width: 220px; }
+.live-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+.seg button.active .live-dot { animation: pulse 1.6s infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
+.console-toolbar .con-search { width: 320px; }
 .console-toolbar .input { height: 32px; font-size: 13px; }
+.con-search .input { padding-right: 92px; }
+.search-count { position: absolute; right: 10px; font-size: 11.5px; color: var(--muted); pointer-events: none; }
 .console-toolbar .grow { flex: 1; }
-.console-log { flex: 1; overflow-y: auto; padding: 12px 18px; background: var(--console-bg); color: var(--console-text); font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12.5px; line-height: 1.7; min-height: 0; }
-.console-log .line { white-space: pre-wrap; word-break: break-word; }
-.console-log .line.warn { color: #f5c451; }
-.console-log .line.error { color: #ff7a85; }
-.console-log .line.join { color: #5eead4; }
-.console-log .line.cmd { color: #a5b4fc; }
-.console-log.f-warn .line:not(.warn):not(.error) { display: none; }
-.console-log.f-error .line:not(.error) { display: none; }
+.archive-mode .live-only { display: none !important; }
+
+.filter-bar { display: flex; align-items: center; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface); flex-wrap: wrap; }
+.fb-label { font-size: 12px; color: var(--muted); font-weight: 600; margin-right: 2px; }
+.fb-presets { margin-left: auto; display: flex; gap: 2px; }
+.fchip { height: 28px; padding: 0 10px; border-radius: 99px; border: 1px solid var(--border); background: transparent; color: var(--muted); cursor: pointer; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; user-select: none; transition: .15s; }
+.fchip i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: .5; }
+.fchip.on { background: var(--surface2); color: var(--text); border-color: var(--border-strong); }
+.fchip.on i { opacity: 1; }
+.fchip.all.on { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.fchip .fcount { font-size: 11px; color: var(--muted); font-weight: 600; }
+.fchip.f-cmd i { color: #FFAA00; } .fchip.f-join i { color: #FFFF55; } .fchip.f-chat i { color: #55FFFF; }
+.fchip.f-event i { color: #55FF55; } .fchip.f-info i { color: #AAAAAA; } .fchip.f-warn i { color: #f5c451; } .fchip.f-error i { color: #ff6b6b; }
+body[data-theme="light"] .fchip.f-join i { color: #c9a400; } body[data-theme="light"] .fchip.f-chat i { color: #0aa5a5; } body[data-theme="light"] .fchip.f-event i { color: #1f9d3a; }
+
+.console-body { flex: 1; display: flex; min-height: 0; }
+.log-files { display: none; width: 260px; flex-shrink: 0; border-right: 1px solid var(--border); background: var(--surface); flex-direction: column; min-height: 0; }
+.archive-mode .log-files { display: flex; }
+.lf-search { display: flex; gap: 6px; padding: 10px; border-bottom: 1px solid var(--border); }
+.lf-search .input { height: 32px; font-size: 12.5px; }
+.lf-list { flex: 1; overflow-y: auto; padding: 6px; }
+.lf-month { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); padding: 10px 8px 4px; }
+.lf-item { width: 100%; display: flex; flex-direction: column; gap: 1px; padding: 8px 10px; border-radius: 8px; border: none; background: none; cursor: pointer; text-align: left; }
+.lf-item:hover { background: var(--surface2); }
+.lf-item.active { background: var(--accent-soft); }
+.lf-item.active .lf-name { color: var(--accent); }
+.lf-name { font-weight: 600; font-size: 13px; }
+.lf-meta { font-size: 11.5px; color: var(--muted); }
+.console-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.archive-head { display: none; align-items: center; gap: 12px; padding: 8px 16px; background: var(--console-bg); border-bottom: 1px solid rgba(255,255,255,.06); color: var(--console-text); font-size: 13px; flex-wrap: wrap; }
+.archive-mode .archive-head:not(:empty) { display: flex; }
+.archive-head .mono { color: #7d859c; font-size: 12px; margin-left: 6px; }
+.archive-head .ah-meta { color: #8590a6; font-size: 12px; margin-right: auto; }
+.archive-head .btn { background: #1d2230; border-color: #343c50; color: #cfd5e4; }
+
+.console-log { flex: 1; overflow-y: auto; padding: 10px 0; background: var(--console-bg); color: var(--console-text); font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace; font-size: 12.5px; line-height: 1.7; min-height: 0; }
+.console-log .line { white-space: pre-wrap; word-break: break-word; padding: 0 18px; border-left: 2px solid transparent; }
+.console-log .line:hover { background: rgba(255,255,255,.035); }
+.console-log .line[data-ln]::before { content: attr(data-ln); display: inline-block; width: 4.5ch; margin-right: 10px; color: #4b5266; text-align: right; user-select: none; }
+.console-log .line.current { background: rgba(255,170,0,.12); border-left-color: #FFAA00; }
+.console-log .line.hit { cursor: pointer; }
 .console-log .line.nomatch { display: none; }
+.hide-cmd .c-cmd, .hide-join .c-join, .hide-chat .c-chat, .hide-event .c-event, .hide-info .c-info, .hide-warn .c-warn, .hide-error .c-error { display: none; }
+.hit-file { position: sticky; top: -10px; padding: 8px 18px 4px; margin-top: 6px; background: var(--console-bg); color: #FFAA00; font-family: Inter, 'Segoe UI', system-ui, sans-serif; font-weight: 700; font-size: 12.5px; z-index: 1; }
+.console-log mark { background: #FFAA00; color: #1a1205; border-radius: 3px; padding: 0 1px; }
 .console-log .console-empty { color: #8590a6; font-family: Inter, 'Segoe UI', system-ui, sans-serif; text-align: center; padding: 60px 20px; font-size: 14px; line-height: 1.8; }
 .console-log .console-empty kbd { background: #1d2230; border: 1px solid #343c50; border-radius: 5px; padding: 1px 7px; color: #5eead4; }
-.console-input-row { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); background: var(--surface); align-items: center; }
-.console-input-row .prompt { color: var(--accent); font-family: 'JetBrains Mono', Consolas, monospace; font-weight: 700; }
-.console-input-row .input { font-family: 'JetBrains Mono', Consolas, monospace; font-size: 13px; }
-.quick-cmds { display: flex; gap: 6px; padding: 0 16px 12px; background: var(--surface); flex-wrap: wrap; }
+
+/* Colori in stile Minecraft (testo della chat di gioco) */
+.lg-time { color: #6b7389; }
+.lg-lvl { font-weight: 700; }
+.lg-warn, .lg-lvl.lg-warn { color: #FFAA00; }
+.lg-error, .lg-lvl.lg-error, .lg-lvl.lg-severe, .lg-lvl.lg-fatal { color: #FF5555; }
+.lg-player { color: #55FFFF; }
+.lg-chat { color: #FFFFFF; }
+.lg-server { color: #FF55FF; }
+.lg-join { color: #FFFF55; }
+.lg-cmdname { color: #FFAA00; font-weight: 700; }
+.lg-cmdtext { color: #FFD27A; }
+.lg-adv { color: #55FF55; }
+.lg-challenge { color: #FF55FF; }
+.lg-death { color: #FF8A8A; }
+.lg-muted { color: #7d859c; }
+
+/* Area comandi con suggerimenti */
+.cmd-area { position: relative; background: var(--surface); border-top: 1px solid var(--border); }
+.console-input-row { display: flex; gap: 8px; padding: 12px 16px 6px; align-items: center; }
+.console-input-row .prompt { color: var(--accent); font-family: 'JetBrains Mono', Consolas, monospace; font-weight: 700; font-size: 16px; }
+.cmd-wrap { position: relative; flex: 1; }
+.cmd-wrap .input { font-family: 'JetBrains Mono', Consolas, monospace; font-size: 13px; background: transparent; position: relative; z-index: 1; }
+.cmd-ghost { position: absolute; inset: 0; padding: 0 13px; display: flex; align-items: center; font-family: 'JetBrains Mono', Consolas, monospace; font-size: 13px; white-space: pre; overflow: hidden; border-radius: 9px; background: var(--bg-soft); border: 1px solid transparent; pointer-events: none; }
+.cmd-ghost .gh-typed { color: transparent; }
+.cmd-ghost .gh-rest { color: var(--muted); opacity: .8; }
+.suggest { position: absolute; z-index: 20; left: 44px; bottom: calc(100% - 4px); width: min(520px, calc(100% - 60px)); max-height: 260px; overflow-y: auto; background: #12141b; border: 1px solid #343c50; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,.45); padding: 4px; font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12.5px; }
+.sg-item { display: flex; align-items: center; gap: 12px; padding: 5px 10px; border-radius: 6px; cursor: pointer; color: #d6dbe7; }
+.sg-item.sel { background: rgba(255,255,85,.12); }
+.sg-item.sel .sg-val { color: #FFFF55; }
+.sg-val { white-space: nowrap; }
+.sg-desc { margin-left: auto; color: #7d859c; font-family: Inter, 'Segoe UI', system-ui, sans-serif; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.syntax-hint { padding: 0 16px 6px 44px; font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px; color: var(--muted); min-height: 4px; }
+.syntax-hint b { color: var(--yellow); font-weight: 700; }
+.syntax-hint .sh-slash { color: var(--muted); }
+.syntax-hint .sh-desc { font-family: Inter, 'Segoe UI', system-ui, sans-serif; color: var(--text2); margin-top: 2px; }
+.quick-cmds { display: flex; gap: 6px; padding: 2px 16px 12px; flex-wrap: wrap; }
 .chip { height: 28px; padding: 0 10px; border-radius: 99px; background: var(--surface2); border: 1px solid var(--border); cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text2); display: inline-flex; align-items: center; gap: 6px; }
 .chip:hover { border-color: var(--accent); color: var(--accent); }
 
 .mini-console { background: var(--console-bg); color: var(--console-text); font-family: 'JetBrains Mono', Consolas, monospace; font-size: 12px; line-height: 1.65; padding: 12px 16px; height: 220px; overflow-y: auto; border-radius: 0 0 14px 14px; }
 .mini-console .line { white-space: pre-wrap; word-break: break-word; }
+.mini-console mark { background: none; color: inherit; }
 .mini-console .line.warn { color: #f5c451; } .mini-console .line.error { color: #ff7a85; } .mini-console .line.join { color: #5eead4; }
 
 /* ── Liste (giocatori, mod, backup) ───────────────────────────────── */
@@ -425,7 +500,10 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
   .page { padding: 16px 16px 32px; }
   .grid.cols-2, .grid.cols-3, .form-grid { grid-template-columns: 1fr; }
   .loader-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .console-toolbar .input-group { width: 100%; }
+  .console-toolbar .con-search { width: 100%; }
+  .archive-mode .console-body { flex-direction: column; }
+  .log-files { width: 100%; max-height: 38%; border-right: none; border-bottom: 1px solid var(--border); }
+  .fb-presets { margin-left: 0; }
   .save-bar { margin: 18px -16px -32px; padding: 12px 16px; }
 }
 @media (max-width: 520px) {
