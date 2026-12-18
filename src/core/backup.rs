@@ -278,7 +278,7 @@ fn create_world_backup_blocking(server_dir: &Path) -> Result<(PathBuf, PathBuf)>
 
 /// true se il file è un backup GSMM (world_backup_*.tar.gz): il prune non deve
 /// mai cancellare archivi di altro tipo che l'utente tiene nella stessa cartella.
-fn is_gsmm_backup(path: &Path) -> bool {
+pub(crate) fn is_gsmm_backup(path: &Path) -> bool {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_lowercase())

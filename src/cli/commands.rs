@@ -83,20 +83,6 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
             if version.is_none() && loader.is_none() {
                 run_interactive_wizard(server_dir).await?;
             } else {
-                let mc_version = match version {
-                    Some(v) => v,
-                    None => crate::downloader::latest_release_or_fallback().await,
-                };
-                // Un loader errato DEVE fallire, non degradare silenziosamente a Fabric
-                let loader_str_opt = loader.as_deref().unwrap_or("fabric");
-                let loader_enum = loader_str_opt.parse::<LoaderType>().map_err(|e| {
-                    eprintln!("{}", format!("⚠ {}", e).yellow());
-                    e
-                })?;
-
-                let (ram_min_mb, ram_max_mb) =
-                    crate::core::config::normalize_ram(ram.unwrap_or(4096));
-
                 let server_name = name.unwrap_or_else(|| {
                     server_dir
                         .file_name()
@@ -104,54 +90,16 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
                         .unwrap_or("server")
                         .to_string()
                 });
-
-                println!(
-                    "Configurazione server automatica (Versione: {}, Loader: {})...",
-                    mc_version, loader_enum
-                );
-
-                let install = install_loader(&loader_enum, &mc_version, server_dir, None).await?;
-
-                if let Some(mod_list) = mods {
-                    install_initial_content(server_dir, &mc_version, &loader_enum, &mod_list).await;
-                }
-
-                ServerConfig::ensure_eula(server_dir).await?;
-                println!("{}", "ℹ EULA Mojang accettata automaticamente in eula.txt (eliminala per rifiutare).".bright_black());
-                ServerConfig::ensure_server_properties(server_dir, 25565, "Minecraft Server GSMM")
-                    .await?;
-
-                let config = ServerConfig {
-                    name: server_name.clone(),
-                    mc_version,
-                    loader: loader_enum,
-                    loader_version: None,
-                    server_jar: install.jar,
-                    java_path: None,
-                    ram_min_mb,
-                    ram_max_mb,
-                    port: 25565,
-                    jvm_args: ServerConfig::default().jvm_args,
-                    launch_args_file: install.launch_args_file,
-                    auto_restart: true,
-                    discord_webhook_url: None,
-                    stop_timeout_secs: crate::core::config::DEFAULT_STOP_TIMEOUT_SECS,
-                };
-                config.save_to_dir(server_dir).await?;
-
-                // Auto-registra nel registro globale
-                if let Ok(mut reg) = Registry::load() {
-                    let _ = reg.register(&server_name, server_dir);
-                    println!(
-                        "{}",
-                        format!(
-                            "✓ Server '{}' registrato nel registro globale.",
-                            server_name
-                        )
-                        .cyan()
-                    );
-                }
-
+                init_server_core(
+                    server_dir,
+                    &server_name,
+                    version,
+                    loader.as_deref().unwrap_or("fabric"),
+                    ram.unwrap_or(4096),
+                    25565,
+                    mods.as_deref(),
+                )
+                .await?;
                 println!(
                     "{}",
                     "✓ Server inizializzato e configurato con successo!"
@@ -1015,4 +963,79 @@ pub async fn handle_console_input(
     }
 
     Ok(false)
+}
+
+/// Crea e configura un nuovo server in `server_dir` (usata da `gsmm init`
+/// non interattivo e dalla Web UI). Scarica il loader, accetta l'EULA, crea
+/// server.properties, salva .gsmm.json e registra il server.
+pub async fn init_server_core(
+    server_dir: &Path,
+    server_name: &str,
+    version: Option<String>,
+    loader: &str,
+    ram_mb: u32,
+    port: u16,
+    mods: Option<&str>,
+) -> Result<ServerConfig> {
+    let mc_version = match version {
+        Some(v) => v,
+        None => crate::downloader::latest_release_or_fallback().await,
+    };
+    // Un loader errato DEVE fallire, non degradare silenziosamente a Fabric
+    let loader_enum = loader.parse::<LoaderType>().map_err(|e| {
+        eprintln!("{}", format!("⚠ {}", e).yellow());
+        e
+    })?;
+    let (ram_min_mb, ram_max_mb) = crate::core::config::normalize_ram(ram_mb);
+
+    println!(
+        "Configurazione server automatica (Versione: {}, Loader: {})...",
+        mc_version, loader_enum
+    );
+    tokio::fs::create_dir_all(server_dir).await?;
+
+    let install = install_loader(&loader_enum, &mc_version, server_dir, None).await?;
+
+    if let Some(mod_list) = mods {
+        install_initial_content(server_dir, &mc_version, &loader_enum, mod_list).await;
+    }
+
+    ServerConfig::ensure_eula(server_dir).await?;
+    println!(
+        "{}",
+        "ℹ EULA Mojang accettata automaticamente in eula.txt (eliminala per rifiutare)."
+            .bright_black()
+    );
+    ServerConfig::ensure_server_properties(server_dir, port, "Minecraft Server GSMM").await?;
+
+    let config = ServerConfig {
+        name: server_name.to_string(),
+        mc_version,
+        loader: loader_enum,
+        loader_version: None,
+        server_jar: install.jar,
+        java_path: None,
+        ram_min_mb,
+        ram_max_mb,
+        port,
+        jvm_args: ServerConfig::default().jvm_args,
+        launch_args_file: install.launch_args_file,
+        auto_restart: true,
+        discord_webhook_url: None,
+        stop_timeout_secs: crate::core::config::DEFAULT_STOP_TIMEOUT_SECS,
+    };
+    config.save_to_dir(server_dir).await?;
+
+    if let Ok(mut reg) = Registry::load() {
+        let _ = reg.register(server_name, server_dir);
+        println!(
+            "{}",
+            format!(
+                "✓ Server '{}' registrato nel registro globale.",
+                server_name
+            )
+            .cyan()
+        );
+    }
+    Ok(config)
 }
