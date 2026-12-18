@@ -29,6 +29,8 @@ use crate::downloader::modrinth::{resolve_installed_file, InstallTarget, Modrint
 use crate::network::port_check::{generate_diagnostics_report, ServerCheckReport};
 use crate::registry::Registry;
 
+mod extra;
+
 #[derive(RustEmbed)]
 #[folder = "src/web/static/"]
 struct Assets;
@@ -353,6 +355,17 @@ fn build_router(state: AppState) -> Router {
         .route("/api/server/upgrade", post(upgrade_server))
         .route("/api/server/backup", post(trigger_backup))
         .route("/api/server/ram", post(update_ram))
+        // Nuova Web UI: giocatori, proprietà, backup, log, creazione server
+        .route("/api/servers/create", post(extra::create_server))
+        .route("/api/players", get(extra::get_players))
+        .route("/api/players/action", post(extra::player_action))
+        .route("/api/properties", get(extra::get_properties).post(extra::set_properties))
+        .route("/api/backups", get(extra::list_backups))
+        .route("/api/backups/restore", post(extra::restore_backup))
+        .route("/api/backups/delete", post(extra::delete_backup))
+        .route("/api/logs", get(extra::list_logs))
+        .route("/api/logs/read", get(extra::read_log))
+        .route("/api/logs/search", get(extra::search_logs))
         .fallback(get(static_handler))
         .layer(middleware::from_fn_with_state(
             state.clone(),
