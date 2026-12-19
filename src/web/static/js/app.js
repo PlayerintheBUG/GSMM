@@ -823,5 +823,14 @@ function init() {
   setExpert(expert);
   renderAll();
   $('mod-results').innerHTML = emptyState('search', t('mods.search_hint_t'), t('mods.search_hint_d'));
+
+  // Login automatico da `gsmm app` / `gsmm web`: http://localhost:8080/#token=...
+  // Il frammento non arriva mai al server; lo togliamo subito dalla barra indirizzi.
+  const m = location.hash.match(/token=([0-9a-fA-F-]{8,})/);
+  if (m) {
+    history.replaceState(null, '', location.pathname + location.search);
+    $('token-input').value = m[1];
+    doLogin();
+  }
 }
 window.addEventListener('DOMContentLoaded', init);
