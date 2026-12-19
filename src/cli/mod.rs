@@ -10,7 +10,7 @@ use std::path::PathBuf;
 #[command(name = "gsmm")]
 #[command(author = "PlayerintheBUG")]
 #[command(version)]
-#[command(about = "Lightweight Minecraft Server Manager (CLI & Web UI)", long_about = None)]
+#[command(about = "Lightweight Minecraft Server Manager (TUI, CLI & Web UI)", long_about = None)]
 pub struct Cli {
     /// Directory del server (default: directory corrente)
     #[arg(short, long, global = true)]
@@ -104,6 +104,27 @@ pub enum Commands {
         /// Porta da verificare (default: dalla config o 25565)
         #[arg(short, long)]
         port: Option<u16>,
+    },
+
+    /// Apre GSMM come applicazione: pannello nel terminale (TUI) per gestire
+    /// più server insieme, con la Web UI già attiva in parallelo.
+    /// È anche ciò che parte con `gsmm` senza argomenti o dall'icona.
+    App {
+        /// Porta della Web UI (se occupata prova le successive)
+        #[arg(short, long, default_value = "8080")]
+        port: u16,
+
+        /// Indirizzo di ascolto della Web UI (default: solo questa macchina)
+        #[arg(short = 'H', long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Non avviare la Web UI
+        #[arg(long)]
+        no_web: bool,
+
+        /// Apri subito l'interfaccia web nel browser
+        #[arg(long)]
+        open: bool,
     },
 
     /// Avvia l'interfaccia grafica Web

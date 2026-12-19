@@ -56,7 +56,7 @@ pub struct AppState {
     /// Sessione attiva: IP del dispositivo collegato + timestamp ultima attività
     session: Arc<Mutex<Option<SessionState>>>,
     /// Manager dei server, chiave = percorso canonico della directory
-    managers: Arc<RwLock<HashMap<PathBuf, Arc<ServerManager>>>>,
+    managers: Managers,
     /// Segnale di arresto della Web UI: chiude i WebSocket aperti, che
     /// altrimenti terrebbero vivo il processo dopo Ctrl+C.
     shutdown: Arc<tokio::sync::watch::Sender<bool>>,
@@ -377,40 +377,150 @@ fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Mappa condivisa dei manager: chiave = percorso canonico della cartella server.
+/// La usano sia la Web UI sia la TUI (`gsmm app`), così entrambe vedono e
+/// controllano gli STESSI processi Minecraft.
+pub type Managers = Arc<RwLock<HashMap<PathBuf, Arc<ServerManager>>>>;
+
+pub fn new_managers() -> Managers {
+    Arc::new(RwLock::new(HashMap::new()))
+}
+
+/// Restituisce (creandolo se serve) il manager del server in `dir`.
+pub async fn manager_for(managers: &Managers, dir: &Path) -> Arc<ServerManager> {
+    let canon = canonical_path(dir);
+    let mut map = managers.write().await;
+    map.entry(canon)
+        .or_insert_with(|| Arc::new(ServerManager::new()))
+        .clone()
+}
+
+/// Web UI avviata in background (usata da `gsmm web` e da `gsmm app`).
+pub struct WebHandle {
+    pub addr: SocketAddr,
+    pub token: String,
+    shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl WebHandle {
+    /// URL locale della dashboard.
+    pub fn url(&self) -> String {
+        let host = if self.addr.ip().is_unspecified() || self.addr.ip().is_loopback() {
+            "localhost".to_string()
+        } else {
+            self.addr.ip().to_string()
+        };
+        format!("http://{}:{}", host, self.addr.port())
+    }
+
+    /// URL che fa il login automatico (il token sta nel frammento `#`,
+    /// che il browser NON invia al server né salva nei log).
+    pub fn login_url(&self) -> String {
+        format!("{}/#token={}", self.url(), self.token)
+    }
+
+    /// Chiude i WebSocket aperti e ferma il server HTTP (non tocca i server Minecraft).
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.task).await;
+    }
+}
+
+fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    // Accetta sia IP ('0.0.0.0') sia hostname ('localhost'): SocketAddr::parse
+    // non gestisce gli hostname e rendeva `gsmm web --host localhost` unusable.
+    use std::net::ToSocketAddrs;
+    let mut addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| anyhow::anyhow!("Host/porta non validi '{}:{}': {}", host, port, e))?
+        .collect();
+    // Preferisci IPv4 se l'hostname risolve a più indirizzi
+    addrs.sort_by_key(|a| !a.is_ipv4());
+    addrs
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Nessun indirizzo risolvibile per '{}:{}'", host, port))
+}
+
+/// Avvia la Web UI in background. Se `port_fallback` è vero e la porta è
+/// occupata, prova le 10 successive (comodo per `gsmm app`).
+pub async fn spawn_web_server(
+    server_dir: Option<&Path>,
+    managers: Managers,
+    port: u16,
+    host: &str,
+    port_fallback: bool,
+) -> Result<WebHandle> {
+    let token = Uuid::new_v4().to_string();
+    let shutdown_tx = Arc::new(tokio::sync::watch::channel(false).0);
+
+    let state = AppState {
+        default_server_dir: server_dir.map(canonical_path),
+        token: Arc::new(token.clone()),
+        session: Arc::new(Mutex::new(None)),
+        managers,
+        shutdown: shutdown_tx.clone(),
+    };
+    let app = build_router(state);
+
+    let tries = if port_fallback { 11 } else { 1 };
+    let mut last_err = None;
+    let mut bound = None;
+    for i in 0..tries {
+        let Some(p) = port.checked_add(i) else { break };
+        let addr = resolve_addr(host, p)?;
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => {
+                bound = Some(l);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let listener = match bound {
+        Some(l) => l,
+        None => {
+            return Err(anyhow::anyhow!(
+                "Impossibile aprire la porta {} su {}: {}",
+                port,
+                host,
+                last_err.map(|e| e.to_string()).unwrap_or_default()
+            ))
+        }
+    };
+    let addr = listener.local_addr()?;
+
+    let mut rx = shutdown_tx.subscribe();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = rx.wait_for(|v| *v).await;
+        })
+        .await;
+    });
+
+    Ok(WebHandle {
+        addr,
+        token,
+        shutdown_tx,
+        task,
+    })
+}
+
 pub async fn start_web_server(
     server_dir: Option<&Path>,
     port: u16,
     host: &str,
     open_browser: bool,
 ) -> Result<()> {
-    let token = Uuid::new_v4().to_string();
-
-    let state = AppState {
-        default_server_dir: server_dir.map(canonical_path),
-        token: Arc::new(token.clone()),
-        session: Arc::new(Mutex::new(None)),
-        managers: Arc::new(RwLock::new(HashMap::new())),
-        shutdown: Arc::new(tokio::sync::watch::channel(false).0),
-    };
-
-    let managers = state.managers.clone();
-    let shutdown_tx = state.shutdown.clone();
-    let app = build_router(state);
-
-    // Accetta sia IP ('0.0.0.0') sia hostname ('localhost'): SocketAddr::parse
-    // non gestisce gli hostname e rendeva `gsmm web --host localhost` unusable.
-    let addr: SocketAddr = {
-        use std::net::ToSocketAddrs;
-        let mut addrs: Vec<SocketAddr> = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| anyhow::anyhow!("Host/porta non validi '{}:{}': {}", host, port, e))?
-            .collect();
-        // Preferisci IPv4 se l'hostname risolve a più indirizzi
-        addrs.sort_by_key(|a| !a.is_ipv4());
-        addrs.into_iter().next().ok_or_else(|| {
-            anyhow::anyhow!("Nessun indirizzo risolvibile per '{}:{}'", host, port)
-        })?
-    };
+    let managers = new_managers();
+    let web = spawn_web_server(server_dir, managers.clone(), port, host, false).await?;
+    let addr = web.addr;
+    let token = web.token.clone();
 
     println!(
         "{}",
@@ -458,32 +568,23 @@ pub async fn start_web_server(
     );
 
     if open_browser && host_is_local(host) {
-        let _ = open::that(format!("http://localhost:{}", port));
+        // Login automatico: chi ha lanciato il comando è già sulla macchina
+        let _ = open::that(web.login_url());
     }
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_all_servers(managers, shutdown_tx))
-    .await?;
-
-    Ok(())
-}
-
-/// Su Ctrl+C / SIGTERM: arresto graceful (con salvataggio) di tutti i server
-/// avviati da questa Web UI, invece di lasciarli morire col processo.
-async fn shutdown_all_servers(
-    managers: Arc<RwLock<HashMap<PathBuf, Arc<ServerManager>>>>,
-    shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
-) {
     wait_shutdown_signal().await;
-    let _ = shutdown_tx.send(true);
     println!(
         "{}",
         "Arresto della Web UI: salvataggio e arresto dei server avviati da qui...".yellow()
     );
+    web.shutdown().await;
+    stop_all_servers(&managers).await;
+    println!("{}", "✓ Server arrestati.".green());
+    Ok(())
+}
+
+/// Arresto graceful (con salvataggio) di tutti i server avviati da questo processo.
+pub async fn stop_all_servers(managers: &Managers) {
     let list: Vec<Arc<ServerManager>> = managers.read().await.values().cloned().collect();
     let stops = list.into_iter().map(|m| async move {
         if m.is_running().await {
@@ -491,10 +592,9 @@ async fn shutdown_all_servers(
         }
     });
     futures_util::future::join_all(stops).await;
-    println!("{}", "✓ Server arrestati.".green());
 }
 
-async fn wait_shutdown_signal() {
+pub async fn wait_shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};

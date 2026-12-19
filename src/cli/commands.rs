@@ -50,28 +50,51 @@ pub fn print_webui_guide() {
     );
 }
 
+/// Apre la TUI; la cartella corrente diventa il server "di casa" se ne contiene uno.
+async fn run_app_here(
+    server_dir: &Path,
+    port: u16,
+    host: String,
+    no_web: bool,
+    open_web: bool,
+) -> Result<()> {
+    let default_dir = if ServerConfig::load_from_dir(server_dir).await.is_ok() {
+        Some(server_dir.to_path_buf())
+    } else {
+        None
+    };
+    crate::app::run_app(crate::app::AppOptions {
+        default_dir,
+        port,
+        host,
+        no_web,
+        open_web,
+    })
+    .await
+}
+
 pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Result<()> {
     match cmd_opt {
         None => {
-            let config_res = ServerConfig::load_from_dir(server_dir).await;
-            if config_res.is_ok() {
+            // `gsmm` da solo (o doppio clic sull'icona) apre l'applicazione
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                run_app_here(server_dir, 8080, "127.0.0.1".into(), false, false).await?;
+            } else {
                 println!(
-                    "Server già configurato in questa directory: {}",
-                    server_dir.display()
-                );
-                println!(
-                    "Digita '{}' per avviare il server, o '{}' per l'interfaccia web.",
-                    "gsmm start".green(),
-                    "gsmm web".cyan()
-                );
-                println!(
-                    "Digita '{}' per riconfigurare o '{}' per la guida.",
+                    "Usa '{}' per il pannello, '{}' per creare un server o '{}' per la guida.",
+                    "gsmm app".green(),
                     "gsmm init".yellow(),
                     "gsmm --help".white()
                 );
-            } else {
-                run_interactive_wizard(server_dir).await?;
             }
+        }
+        Some(Commands::App {
+            port,
+            host,
+            no_web,
+            open,
+        }) => {
+            run_app_here(server_dir, port, host, no_web, open).await?;
         }
         Some(Commands::Init {
             version,

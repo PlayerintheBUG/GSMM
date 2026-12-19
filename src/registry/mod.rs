@@ -19,6 +19,22 @@ pub struct Registry {
 }
 
 fn registry_path() -> Result<PathBuf> {
+    // I test chiamano register()/unregister(), che salvano: senza questo
+    // `cargo test` svuotava il registro VERO dell'utente.
+    #[cfg(test)]
+    {
+        Ok(std::env::temp_dir()
+            .join(format!("gsmm-test-registry-{}", std::process::id()))
+            .join("registry.json"))
+    }
+    #[cfg(not(test))]
+    {
+        registry_path_real()
+    }
+}
+
+#[cfg(not(test))]
+fn registry_path_real() -> Result<PathBuf> {
     let config_dir = dirs::config_dir().ok_or_else(|| {
         anyhow::anyhow!("Impossibile trovare la directory di configurazione utente")
     })?;

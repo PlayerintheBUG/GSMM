@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=GSMM
+GenericName=Minecraft Server Manager
+GenericName[it]=Gestore server Minecraft
+Comment=Manage your Minecraft servers from the terminal or the browser
+Comment[it]=Gestisci i tuoi server Minecraft dal terminale o dal browser
+Exec=gsmm app
+Icon=gsmm
+Terminal=true
+Categories=Game;Utility;
+Keywords=minecraft;server;mod;fabric;paper;
+StartupNotify=false

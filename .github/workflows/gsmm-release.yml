@@ -3,24 +3,34 @@ name: Release Build
 on:
   push:
     tags:
-      - 'v*' 
+      - 'v*'
+  # Prova dei pacchetti senza pubblicare una release
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'build.rs'
+      - '.github/workflows/gsmm-release.yml'
 
 jobs:
   build:
     name: Build (${{ matrix.asset_name }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact_name: gsmm
             asset_name: gsmm-linux-x86_64
+            deb_arch: amd64
 
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact_name: gsmm
             asset_name: gsmm-linux-aarch64
+            deb_arch: arm64
 
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -47,36 +57,95 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Run tests
+        # I test dei binari x86_64 su runner ARM (macOS) girano sotto Rosetta
         run: cargo test --target ${{ matrix.target }}
 
       - name: Build binary
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Version
+        id: ver
+        shell: bash
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
 
       - name: Prepare binary asset
         shell: bash
         run: |
-          cd target/${{ matrix.target }}/release
-          mv ${{ matrix.artifact_name }} ${{ matrix.asset_name }}
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/${{ matrix.artifact_name }} dist/${{ matrix.asset_name }}
+
+      # ── Linux: .deb + archivio con install.sh (menu applicazioni → terminale)
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb --no-build --no-strip --target ${{ matrix.target }} \
+            --output dist/gsmm_${{ steps.ver.outputs.version }}_${{ matrix.deb_arch }}.deb
+          PKG=gsmm-${{ steps.ver.outputs.version }}-${{ matrix.asset_name }}
+          mkdir -p "$PKG"
+          cp target/${{ matrix.target }}/release/gsmm "$PKG/"
+          cp packaging/linux/install.sh packaging/linux/gsmm.desktop \
+             packaging/icons/gsmm.png packaging/icons/gsmm.svg README.md LICENSE "$PKG/"
+          tar czf "dist/$PKG.tar.gz" "$PKG"
+
+      # ── Windows: installer Inno Setup (menu Start → finestra di terminale)
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" `
+                  "/DSourceExe=$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release\gsmm.exe" `
+                  packaging\windows\gsmm.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
-          path: target/${{ matrix.target }}/release/${{ matrix.asset_name }}
+          path: dist/*
+
+  # ── macOS: binario universale + GSMM.app (apre il Terminale) + .dmg
+  macos-app:
+    name: macOS app (.dmg)
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gsmm-macos-*
+          path: mac
+          merge-multiple: true
+
+      - name: Build GSMM.app and dmg
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          lipo -create mac/gsmm-macos-x86_64-intel mac/gsmm-macos-aarch64-apple -output mac/gsmm
+          chmod +x mac/gsmm
+          mkdir -p dist
+          packaging/macos/build-app.sh mac/gsmm "$VERSION" dist
+          rm -rf dist/GSMM.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gsmm-macos-dmg
+          path: dist/GSMM-macos.dmg
 
   release:
     name: Create GitHub Release
-    needs: build
+    needs: [build, macos-app]
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
-      contents: write 
+      contents: write
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
- 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:

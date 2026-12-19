@@ -25,6 +25,7 @@
    - 4.9 [network — diagnostica rete](#49-network--diagnostica-rete)
    - 4.10 [service — systemd/launchd/Task Scheduler](#410-service--systemdlaunchdtask-scheduler)
    - 4.11 [web — server Axum e Web UI](#411-web--server-axum-e-web-ui)
+   - 4.12 [app — il pannello TUI e i pacchetti di installazione](#412-app--il-pannello-tui-e-i-pacchetti-di-installazione)
 5. [Flussi end-to-end](#5-flussi-end-to-end)
 6. [Le decisioni di design (il "perché")](#6-le-decisioni-di-design-il-perché)
 7. [Sicurezza](#7-sicurezza)
@@ -539,6 +540,36 @@ rilascia la sessione **solo al proprietario**.
 memoria e lo manda come header `X-GSMM-Token` su ogni fetch; apre la WS mandando il
 token nel primo messaggio; **grafico canvas** CPU/RAM alimentato da polling di
 `/api/stats/history` + `/api/stats`; console live in tempo reale; selettore multi-server.
+
+### 4.12 app — il pannello TUI e i pacchetti di installazione
+
+`gsmm app` (e `gsmm` senza argomenti, che è ciò che lanciano le icone degli
+installer) apre un pannello a schermo intero fatto con **ratatui**.
+
+- **Un solo processo per TUI e Web.** `run_app` crea la mappa condivisa dei
+  `ServerManager` (`web::server::Managers`) e la passa sia a
+  `spawn_web_server` sia alla TUI: un server avviato dalla web compare acceso
+  nel pannello (con la console) e viceversa. `gsmm web` usa la stessa funzione.
+- **Login automatico.** `W` apre `http://localhost:PORTA/#token=…`: il token sta
+  nel frammento `#`, che il browser non invia mai al server; `app.js` lo legge,
+  fa il login e lo cancella dalla barra degli indirizzi.
+- **stdout rediretto.** Molte parti del codice usano `println!` (download,
+  avvio Java, backup): durante la TUI stdout/stderr vanno in
+  `~/.config/gsmm/app.log` (`app/stdio.rs`: `dup2` su Unix, `SetStdHandle` su
+  Windows) e il pannello disegna direttamente su `/dev/tty` / `CONOUT$`.
+  Attenzione: crossterm chiede la posizione del cursore scrivendo su stdout,
+  quindi `Terminal::new`/`clear()` vanno chiamati a stdout NON rediretto.
+- **Wizard.** `N`/`A` sospendono la TUI (stdout ripristinato), usano i prompt
+  `inquire` di sempre e poi tornano al pannello.
+- **Uscita sicura.** `Q`, SIGHUP (finestra del terminale chiusa), SIGTERM o la
+  chiusura della console su Windows fermano con salvataggio tutti i server
+  avviati da questo processo.
+
+I pacchetti stanno in `packaging/` e li costruisce `gsmm-release.yml`:
+`.deb` (cargo-deb) e `.tar.gz` con `install.sh` per Linux (voce di menu con
+`Terminal=true`), installer **Inno Setup** per Windows (collegamento a
+`gsmm.exe app`, che apre da sé una console) e **GSMM.app** in un `.dmg` per
+macOS (un piccolo script che fa `open -a Terminal` sul binario universale).
 
 ---
 

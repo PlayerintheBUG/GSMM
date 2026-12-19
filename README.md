@@ -2,9 +2,9 @@
 
 **GSMM** è un gestore di server Minecraft **ultra-leggero**, modulare e multipiattaforma (Linux, Windows, macOS) scritto in **Rust**.
 
-Progettato per garantire il **minimo consumo di risorse** (~10 MB di RAM, 0% CPU in idle), include sia una potente **CLI interattiva** (ideale per ambienti headless e VPS) sia una **Web UI moderna embedded** in un unico binario autonomo.
+Progettato per garantire il **minimo consumo di risorse** (~10 MB di RAM, 0% CPU in idle), include un **pannello nel terminale (TUI)** che si apre come un'app, una potente **CLI** (ideale per ambienti headless e VPS) e una **Web UI moderna embedded**, tutto in un unico binario autonomo.
 
-> **Versione attuale: v1.2.0** — loader supportati: Vanilla, Paper, Purpur, Fabric, Forge, NeoForge.
+> **Versione attuale: v1.3.0** — loader supportati: Vanilla, Paper, Purpur, Fabric, Forge, NeoForge.
 > Supporta sia le versioni legacy `1.X.Y` sia il nuovo schema `ANNO.DROP` di Mojang (26.1, 26.4, ...): per 26.x serve **Java 25**.
 >
 > 📖 **Vuoi capire come funziona dentro?** Leggi la [guida completa al progetto](docs/GUIDA_PROGETTO.md): architettura, logica di ogni scelta e documentazione del codice modulo per modulo.
@@ -61,6 +61,38 @@ Progettato per garantire il **minimo consumo di risorse** (~10 MB di RAM, 0% CPU
 ---
 
 ## 📦 Installazione e Compilazione
+
+### Installazione come app (consigliata)
+Scarica il pacchetto per il tuo sistema dalla pagina [Releases](https://github.com/PlayerintheBUG/GSMM/releases/latest):
+
+| Sistema | File | Cosa fa |
+|---|---|---|
+| **Windows** | `GSMM-Setup-windows-x86_64.exe` | Installer classico (senza permessi di amministratore): icona nel menu Start, sul desktop (opzionale) e `gsmm` nel PATH (opzionale). |
+| **Linux (Ubuntu, Debian, Mint…)** | `gsmm_<versione>_amd64.deb` / `_arm64.deb` | Doppio clic o `sudo apt install ./gsmm_*.deb`: compare "GSMM" nel menu delle applicazioni. |
+| **Linux (qualsiasi)** | `gsmm-<versione>-gsmm-linux-x86_64.tar.gz` | Estrai e lancia `./install.sh` (installa in `~/.local`, niente sudo; `./install.sh --uninstall` per toglierlo). |
+| **macOS** | `GSMM-macos.dmg` | Trascina **GSMM** in Applicazioni. Al primo avvio: tasto destro → **Apri** (l'app non è firmata da Apple). |
+
+Quando apri **GSMM** dall'icona si apre una finestra di terminale con il **pannello GSMM**, esattamente come se avessi scritto `gsmm` in un terminale:
+
+* a sinistra l'elenco dei tuoi server (● acceso, ○ spento, ◐ acceso da un servizio/altra finestra);
+* a destra informazioni, CPU/RAM e la **console live** del server scelto, con la riga per i comandi;
+* in alto l'indirizzo della **Web UI, già attiva**: premi **W** e si apre nel browser **già collegata** (niente token da copiare).
+
+Puoi gestire **più server contemporaneamente** sia dal pannello sia dalla web: è lo stesso programma, quindi un server avviato da una parte si vede e si ferma anche dall'altra.
+
+| Tasto | Azione |
+|---|---|
+| `↑` `↓` | scegli il server |
+| `S` / `X` / `R` | avvia / ferma (salvando) / riavvia |
+| `Invio` | scrivi un comando nella console (`↑↓` = cronologia, `Esc` = chiudi) |
+| `PagSu` `PagGiù` | scorri la console |
+| `B` | backup del mondo |
+| `W` | apri l'interfaccia web |
+| `N` / `A` / `D` | nuovo server (wizard) / aggiungi esistente / togli dall'elenco |
+| `?` | aiuto (mostra anche il token per accedere da un altro browser) |
+| `Q` | esci: i server accesi vengono salvati e fermati |
+
+Anche chiudendo la finestra del terminale i server vengono salvati e fermati. Le opzioni: `gsmm app --port 8090`, `--no-web`, `--open` (apre subito il browser).
 
 ### Prerequisiti
 * [Rust & Cargo](https://rustup.rs/) (1.75+)
@@ -252,6 +284,7 @@ Ogni directory server contiene un file `.gsmm.json` con la configurazione GSMM. 
 GSMM/
 ├── src/
 │   ├── main.rs            # Entry point dell'applicazione
+│   ├── app/               # Pannello TUI (`gsmm app`): multi-server + Web UI nello stesso processo
 │   ├── cli/               # Parser argomenti clap, comandi e wizard interattivo
 │   ├── core/
 │   │   ├── config.rs      # Gestione file di configurazione (.gsmm.json)
@@ -266,6 +299,7 @@ GSMM/
 │   ├── registry/          # Registro globale multi-server (~/.config/gsmm/registry.json)
 │   ├── service/           # Gestione servizi di sistema (systemd, launchd, task scheduler)
 │   └── web/               # Server Axum, middleware token auth, WebSocket e Web UI embedded
+├── packaging/         # Icone, .desktop + install.sh (Linux), Inno Setup (Windows), GSMM.app (macOS)
 ├── Cargo.toml
 └── LICENSE
 ```
