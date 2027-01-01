@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use colored::*;
 use std::collections::HashSet;
 use std::path::Path;
@@ -10,6 +10,7 @@ use crate::core::config::{LoaderType, ServerConfig};
 use crate::core::process::ServerManager;
 use crate::downloader::install_loader;
 use crate::downloader::modrinth::{resolve_installed_file, InstallTarget, ModrinthClient};
+use crate::downloader::modupdate::{plan_updates, StagedUpdate, UpdatePlan, UpdateSummary};
 use crate::network::port_check::{generate_diagnostics_report, print_diagnostics_report};
 use crate::registry::Registry;
 use crate::web::server::start_web_server;
@@ -159,6 +160,7 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
             backup,
             allow_downgrade,
             ignore_incompatible,
+            no_update_mods,
         }) => {
             if version.is_none() && loader.is_none() {
                 super::interactive::run_upgrade_wizard(server_dir).await?;
@@ -171,7 +173,7 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
                     None
                 };
                 let do_backup = backup.unwrap_or(true);
-                let res_msg = upgrade_server_core(
+                let report = upgrade_server_core(
                     server_dir,
                     &target_version,
                     target_loader,
@@ -179,10 +181,14 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
                         backup: do_backup,
                         allow_downgrade,
                         ignore_incompatible,
+                        update_mods: !no_update_mods,
                     },
                 )
                 .await?;
-                println!("{}", format!("✓ {}", res_msg).green().bold());
+                println!("{}", format!("✓ {}", report.message).green().bold());
+                if let Some(mods) = &report.mods {
+                    print_update_summary(mods, true);
+                }
             }
         }
         Some(Commands::Backup(cmd)) => match cmd {
@@ -228,6 +234,9 @@ pub async fn handle_command(cmd_opt: Option<Commands>, server_dir: &Path) -> Res
             }
             ModCommands::List => {
                 list_mods_cli(server_dir).await?;
+            }
+            ModCommands::Update { check } => {
+                update_mods_cli(server_dir, check).await?;
             }
             ModCommands::Remove { filename } => {
                 remove_mod_cli(&filename, server_dir).await?;
@@ -632,6 +641,8 @@ pub struct UpgradeOptions {
     pub backup: bool,
     pub allow_downgrade: bool,
     pub ignore_incompatible: bool,
+    /// Porta mod/plugin alla versione giusta per il nuovo Minecraft.
+    pub update_mods: bool,
 }
 
 /// true se `new_version` è precedente a `current` (downgrade del mondo).
@@ -642,37 +653,109 @@ pub fn is_downgrade(current: &str, new_version: &str) -> bool {
     )
 }
 
-/// Mod/plugin installati senza una versione compatibile con il nuovo target.
-/// Errori di rete → lista vuota con avviso (non blocca l'upgrade).
-pub async fn incompatible_content(
+/// Piano di aggiornamento di mod/plugin verso una nuova versione o loader.
+/// `None` se non c'è nulla da aggiornare: Vanilla, oppure cambio di famiglia
+/// (mods/ ↔ plugins/), dove i vecchi contenuti non verranno caricati.
+pub async fn content_update_plan(
     server_dir: &Path,
     current: &ServerConfig,
     new_version: &str,
     new_loader: &LoaderType,
-) -> Vec<String> {
-    let (Some(old_sub), Ok(target)) = (
-        current.loader.content_dir(),
-        InstallTarget::for_server(server_dir, new_version, new_loader),
-    ) else {
-        return Vec::new();
+) -> Result<Option<(InstallTarget, UpdatePlan)>> {
+    if current.loader.content_dir() != new_loader.content_dir() {
+        return Ok(None);
+    }
+    let Ok(target) = InstallTarget::for_server(server_dir, new_version, new_loader) else {
+        return Ok(None);
     };
-    // Cambio di famiglia (mods/ ↔ plugins/): i vecchi contenuti non verranno caricati
-    if server_dir.join(old_sub) != target.dir {
-        return Vec::new();
+    let plan = plan_updates(&ModrinthClient::new(), &target).await?;
+    Ok(Some((target, plan)))
+}
+
+/// Esito di `upgrade_server_core`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UpgradeReport {
+    pub message: String,
+    /// Cosa è successo a mod/plugin (None: non c'era nulla da aggiornare).
+    pub mods: Option<UpdateSummary>,
+}
+
+fn ensure_stopped(server_dir: &Path) -> Result<()> {
+    if let Some(pid) = crate::core::process::running_java_pid(server_dir) {
+        anyhow::bail!(
+            "Il server risulta in esecuzione (PID {}). Arrestalo prima di aggiornare.",
+            pid
+        );
     }
-    match ModrinthClient::new()
-        .incompatible_with(&target.dir, &target)
-        .await
-    {
-        Ok(list) => list,
-        Err(e) => {
-            println!(
-                "{}",
-                format!("⚠ Impossibile verificare la compatibilità delle mod: {}", e).yellow()
-            );
-            Vec::new()
+    Ok(())
+}
+
+/// Cerca gli aggiornamenti delle mod per la versione attuale, senza installarli.
+pub async fn check_mod_updates(server_dir: &Path) -> Result<UpdateSummary> {
+    let (_, target) = server_target(server_dir).await?;
+    Ok(plan_updates(&ModrinthClient::new(), &target).await?.summary)
+}
+
+/// Aggiorna mod/plugin alla versione più recente per il server attuale.
+pub async fn update_mods_core(server_dir: &Path) -> Result<UpdateSummary> {
+    ensure_stopped(server_dir)?;
+    let (_, target) = server_target(server_dir).await?;
+    let client = ModrinthClient::new();
+    let plan = plan_updates(&client, &target).await?;
+    let mut summary = plan.summary.clone();
+    let staged = StagedUpdate::download(&client, server_dir, &target, plan).await?;
+    summary.old_files_dir = staged.commit(server_dir)?.map(|p| p.display().to_string());
+    Ok(summary)
+}
+
+/// Stampa il riepilogo; `done` = aggiornamento già eseguito.
+pub fn print_update_summary(s: &UpdateSummary, done: bool) {
+    for u in &s.updated {
+        println!(
+            "  {} {} → {}",
+            if done { "✓" } else { "•" },
+            u.old_file,
+            u.new_file.green()
+        );
+    }
+    for a in &s.added {
+        println!("  + {} (nuova dipendenza richiesta)", a.green());
+    }
+    if !s.up_to_date.is_empty() {
+        println!("  = Già aggiornati: {}", s.up_to_date.len());
+    }
+    let warn = |title: &str, list: &[String]| {
+        if !list.is_empty() {
+            println!("{}", format!("  ⚠ {}: {}", title, list.join(", ")).yellow());
         }
+    };
+    warn("Nessuna versione compatibile", &s.incompatible);
+    warn("Saltati", &s.skipped);
+    warn("Non su Modrinth, da controllare a mano", &s.unknown);
+    if let Some(d) = &s.old_files_dir {
+        println!("  ℹ I vecchi file sono in {}", d);
     }
+}
+
+pub async fn update_mods_cli(server_dir: &Path, check_only: bool) -> Result<()> {
+    println!("Controllo degli aggiornamenti su Modrinth...");
+    let summary = if check_only {
+        check_mod_updates(server_dir).await?
+    } else {
+        update_mods_core(server_dir).await?
+    };
+    if !summary.has_changes() {
+        println!("{}", "✓ Nessun aggiornamento disponibile.".green());
+    } else if check_only {
+        println!("Aggiornamenti disponibili:");
+    } else {
+        println!("{}", "✓ Mod/plugin aggiornati:".green().bold());
+    }
+    print_update_summary(&summary, !check_only);
+    if check_only && summary.has_changes() {
+        println!("Per installarli, a server spento: gsmm mod update");
+    }
+    Ok(())
 }
 
 pub async fn upgrade_server_core(
@@ -680,17 +763,12 @@ pub async fn upgrade_server_core(
     new_version: &str,
     new_loader: Option<LoaderType>,
     opts: UpgradeOptions,
-) -> Result<String> {
+) -> Result<UpgradeReport> {
     let mut config = ServerConfig::load_from_dir(server_dir).await?;
 
     // Prima di tutto: niente upgrade (né backup senza save-off) col server acceso,
     // qualunque processo GSMM lo stia gestendo.
-    if let Some(pid) = crate::core::process::running_java_pid(server_dir) {
-        anyhow::bail!(
-            "Il server risulta in esecuzione (PID {}). Arrestalo prima di aggiornare.",
-            pid
-        );
-    }
+    ensure_stopped(server_dir)?;
 
     if is_downgrade(&config.mc_version, new_version) && !opts.allow_downgrade {
         anyhow::bail!(
@@ -702,12 +780,31 @@ pub async fn upgrade_server_core(
 
     let loader = new_loader.unwrap_or_else(|| config.loader.clone());
 
-    let incompatible = incompatible_content(server_dir, &config, new_version, &loader).await;
-    if !incompatible.is_empty() {
-        let list = incompatible.join(", ");
+    let content = match content_update_plan(server_dir, &config, new_version, &loader).await {
+        Ok(c) => c,
+        // Cambiare versione senza sapere se le mod reggono può bloccare il
+        // server dopo che il mondo è già stato convertito: meglio fermarsi.
+        Err(e) if !opts.ignore_incompatible => {
+            return Err(e.context(
+                "Impossibile controllare mod/plugin su Modrinth: riprova più tardi, oppure usa --ignore-incompatible per procedere senza controllo",
+            ));
+        }
+        Err(e) => {
+            println!(
+                "{}",
+                format!("⚠ Mod/plugin non controllati né aggiornati: {}", e).yellow()
+            );
+            None
+        }
+    };
+    if let Some((_, plan)) = content
+        .as_ref()
+        .filter(|(_, p)| !p.summary.incompatible.is_empty())
+    {
+        let list = plan.summary.incompatible.join(", ");
         if !opts.ignore_incompatible {
             anyhow::bail!(
-                "Queste mod/plugin non hanno una versione per MC {} ({}): {}. Rimuovile o aggiornale, oppure usa --ignore-incompatible.",
+                "Queste mod/plugin non hanno una versione per MC {} ({}): {}. Rimuovile, oppure usa --ignore-incompatible.",
                 new_version,
                 loader,
                 list
@@ -716,7 +813,7 @@ pub async fn upgrade_server_core(
         println!(
             "{}",
             format!(
-                "⚠ Contenuti senza versione compatibile (ignorati): {}",
+                "⚠ Contenuti senza versione compatibile (lasciati come sono): {}",
                 list
             )
             .yellow()
@@ -749,6 +846,23 @@ pub async fn upgrade_server_core(
         );
     }
 
+    // Mod/plugin scaricati e verificati PRIMA di toccare il server; lo scambio
+    // avviene solo dopo che il nuovo server è stato installato.
+    let client = ModrinthClient::new();
+    let staged = match content {
+        Some((target, plan)) if opts.update_mods => {
+            let summary = plan.summary.clone();
+            if summary.has_changes() {
+                println!("Scaricamento mod/plugin per MC {}...", new_version);
+            }
+            let staged = StagedUpdate::download(&client, server_dir, &target, plan)
+                .await
+                .context("Aggiornamento di mod/plugin non riuscito, server non modificato")?;
+            Some((staged, summary))
+        }
+        _ => None,
+    };
+
     println!("Scaricamento server per MC {} ({loader})...", new_version);
     let install = install_loader(
         &loader,
@@ -758,16 +872,27 @@ pub async fn upgrade_server_core(
     )
     .await?;
 
+    let mods = match staged {
+        Some((staged, mut summary)) => {
+            summary.old_files_dir = staged.commit(server_dir)?.map(|p| p.display().to_string());
+            Some(summary)
+        }
+        None => None,
+    };
+
     config.mc_version = new_version.to_string();
     config.loader = loader;
     config.server_jar = install.jar;
     config.launch_args_file = install.launch_args_file;
     config.save_to_dir(server_dir).await?;
 
-    Ok(format!(
-        "Server aggiornato con successo a Minecraft {} ({}) preservando il mondo!",
-        config.mc_version, config.loader
-    ))
+    Ok(UpgradeReport {
+        message: format!(
+            "Server aggiornato con successo a Minecraft {} ({}) preservando il mondo!",
+            config.mc_version, config.loader
+        ),
+        mods,
+    })
 }
 
 pub async fn handle_console_input(
@@ -832,6 +957,10 @@ pub async fn handle_console_input(
             println!(
                 "• {}           - Elenca le mod installate",
                 "!mod list".yellow()
+            );
+            println!(
+                "• {}         - Controlla se ci sono aggiornamenti per le mod",
+                "!mod update".yellow()
             );
             println!(
                 "• {} <file>        - Rimuove una mod",
@@ -942,7 +1071,7 @@ pub async fn handle_console_input(
             "mod" => {
                 if args.len() < 2 {
                     println!(
-                        "Usa: !mod search <nome>, !mod add <slug>, !mod list, !mod remove <file>"
+                        "Usa: !mod search <nome>, !mod add <slug>, !mod list, !mod update, !mod remove <file>"
                     );
                     return Ok(true);
                 }
@@ -959,6 +1088,12 @@ pub async fn handle_console_input(
                     "list" => {
                         let _ = list_mods_cli(server_dir).await;
                     }
+                    // A server acceso i jar sono in uso: qui si controlla soltanto.
+                    "update" => {
+                        if let Err(e) = update_mods_cli(server_dir, true).await {
+                            eprintln!("✗ {:#}", e);
+                        }
+                    }
                     "remove" | "rm" => {
                         if let Some(file) = args.get(2) {
                             let _ = remove_mod_cli(file, server_dir).await;
@@ -968,7 +1103,7 @@ pub async fn handle_console_input(
                     }
                     other => {
                         println!(
-                            "Sottocomando mod sconosciuto: '{}'. Usa: search, add, list, remove",
+                            "Sottocomando mod sconosciuto: '{}'. Usa: search, add, list, update, remove",
                             other
                         );
                     }

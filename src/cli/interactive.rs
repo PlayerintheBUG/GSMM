@@ -7,7 +7,6 @@ use crate::core::config::{LoaderType, ServerConfig};
 use crate::core::java::{detect_java_for_mc, get_recommended_java_version};
 use crate::core::mcversion::FALLBACK_MC_VERSION;
 use crate::downloader::install_loader;
-use crate::downloader::modrinth::ModrinthClient;
 use crate::downloader::mojang::MojangClient;
 
 pub async fn run_interactive_wizard(server_dir: &Path) -> Result<ServerConfig> {
@@ -443,32 +442,47 @@ pub async fn run_upgrade_wizard(server_dir: &Path) -> Result<ServerConfig> {
     };
 
     // 4. Compatibilità mod/plugin
-    let incompatible = crate::cli::commands::incompatible_content(
+    let mut ignore_incompatible = false;
+    let mut update_mods = true;
+    match crate::cli::commands::content_update_plan(
         server_dir,
         &config,
         &new_mc_version,
         &new_loader,
     )
-    .await;
-    let mut ignore_incompatible = false;
-    if !incompatible.is_empty() {
-        println!(
-            "{}",
-            format!(
-                "⚠️  Senza versione per MC {}: {}",
-                new_mc_version,
-                incompatible.join(", ")
-            )
-            .yellow()
-            .bold()
-        );
-        ignore_incompatible = Confirm::new(
-            "Procedere lo stesso? (il server potrebbe non avviarsi finché non le rimuovi)",
-        )
-        .with_default(false)
-        .prompt()?;
-        if !ignore_incompatible {
-            anyhow::bail!("Aggiornamento annullato.");
+    .await
+    {
+        Ok(Some((_, plan))) => {
+            crate::cli::commands::print_update_summary(&plan.summary, false);
+            if plan.summary.has_changes() {
+                update_mods = Confirm::new("Aggiornare anche mod/plugin?")
+                    .with_default(true)
+                    .prompt()?;
+            }
+            if !plan.summary.incompatible.is_empty() {
+                ignore_incompatible = Confirm::new(
+                    "Alcune mod non hanno una versione compatibile. Procedere lo stesso? (il server potrebbe non avviarsi finché non le rimuovi)",
+                )
+                .with_default(false)
+                .prompt()?;
+                if !ignore_incompatible {
+                    anyhow::bail!("Aggiornamento annullato.");
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            println!(
+                "{}",
+                format!("⚠️  Impossibile controllare mod/plugin: {:#}", e).yellow()
+            );
+            ignore_incompatible =
+                Confirm::new("Procedere senza controllare né aggiornare mod/plugin?")
+                    .with_default(false)
+                    .prompt()?;
+            if !ignore_incompatible {
+                anyhow::bail!("Aggiornamento annullato.");
+            }
         }
     }
 
@@ -482,7 +496,7 @@ pub async fn run_upgrade_wizard(server_dir: &Path) -> Result<ServerConfig> {
         .cyan()
         .bold()
     );
-    let msg = crate::cli::commands::upgrade_server_core(
+    let report = crate::cli::commands::upgrade_server_core(
         server_dir,
         &new_mc_version,
         Some(new_loader),
@@ -490,25 +504,14 @@ pub async fn run_upgrade_wizard(server_dir: &Path) -> Result<ServerConfig> {
             backup: want_backup,
             allow_downgrade,
             ignore_incompatible,
+            update_mods,
         },
     )
     .await?;
     let config = ServerConfig::load_from_dir(server_dir).await?;
 
-    if let Some(sub) = config.loader.content_dir() {
-        if let Ok(installed) = ModrinthClient::list_installed_mods(&server_dir.join(sub)).await {
-            if !installed.is_empty() {
-                println!(
-                    "{}",
-                    format!(
-                        "ℹ {} file in {}/. Per aggiornarli alla nuova versione: gsmm mod add <nome>.",
-                        installed.len(),
-                        sub
-                    )
-                    .bright_black()
-                );
-            }
-        }
+    if let Some(mods) = &report.mods {
+        crate::cli::commands::print_update_summary(mods, true);
     }
 
     println!(
@@ -517,7 +520,7 @@ pub async fn run_upgrade_wizard(server_dir: &Path) -> Result<ServerConfig> {
             .green()
             .bold()
     );
-    println!("{}", format!("✨ {}", msg).green().bold());
+    println!("{}", format!("✨ {}", report.message).green().bold());
     println!(
         "• Per avviare il server aggiornato: {}",
         "gsmm start".white().bold()

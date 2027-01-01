@@ -339,7 +339,7 @@
           <div class="list" id="mod-results"></div>
         </div>
         <div class="card">
-          <div class="card-head"><h4><svg class="icon sm"><use href="#i-package"/></svg><span data-i18n="mods.installed"></span></h4><div class="ch-actions"><span class="pill" id="mods-count">0</span></div></div>
+          <div class="card-head"><h4><svg class="icon sm"><use href="#i-package"/></svg><span data-i18n="mods.installed"></span></h4><div class="ch-actions"><span class="pill" id="mods-count">0</span><button class="btn sm" id="mods-update-btn" onclick="checkModUpdates()"><svg class="icon sm"><use href="#i-refresh"/></svg><span data-i18n="mods.update"></span></button></div></div>
           <div class="list" id="installed-mods"></div>
         </div>
       </div>
@@ -449,10 +449,11 @@
             </div>
             <div>
               <div class="field-inline"><div class="fi-text"><b data-i18n="set.backup_first"></b><span data-i18n="set.backup_first_d"></span></div><div class="fi-ctrl"><span class="switch"><input type="checkbox" id="upg-backup" checked><span class="slider"></span></span></div></div>
+              <div class="field-inline"><div class="fi-text"><b data-i18n="set.update_mods"></b><span data-i18n="set.update_mods_d"></span></div><div class="fi-ctrl"><span class="switch"><input type="checkbox" id="upg-mods" checked><span class="slider"></span></span></div></div>
               <div class="field-inline adv"><div class="fi-text"><b data-i18n="set.allow_downgrade"></b><span data-i18n="set.allow_downgrade_d"></span></div><div class="fi-ctrl"><span class="switch"><input type="checkbox" id="upg-downgrade"><span class="slider"></span></span></div></div>
               <div class="field-inline adv"><div class="fi-text"><b data-i18n="set.ignore_incompat"></b><span data-i18n="set.ignore_incompat_d"></span></div><div class="fi-ctrl"><span class="switch"><input type="checkbox" id="upg-ignore"><span class="slider"></span></span></div></div>
             </div>
-            <div style="display:flex;justify-content:flex-end"><button class="btn primary" onclick="upgradeServer()"><svg class="icon sm"><use href="#i-upload"/></svg><span data-i18n="set.upgrade_btn"></span></button></div>
+            <div style="display:flex;justify-content:flex-end"><button class="btn primary" id="upg-btn" onclick="upgradeServer()"><svg class="icon sm"><use href="#i-upload"/></svg><span data-i18n="set.upgrade_btn"></span></button></div>
           </div>
         </div>
         <div class="card">
@@ -552,6 +553,18 @@
     <div class="modal-foot">
       <button class="btn ghost" id="confirm-cancel" data-i18n="ui.cancel"></button>
       <button class="btn danger" id="confirm-ok"></button>
+    </div>
+  </div>
+</div>
+
+<!-- ═════════════ Aggiornamento mod: anteprima e risultato ═════════════ -->
+<div class="modal-overlay" id="mods-update-modal">
+  <div class="modal wide">
+    <div class="modal-head"><h3 id="mu-title"></h3></div>
+    <div class="modal-body" id="mu-body"></div>
+    <div class="modal-foot">
+      <button class="btn ghost" id="mu-close" onclick="closeModal('mods-update-modal')"></button>
+      <button class="btn primary" id="mu-ok" onclick="applyModUpdates()"><svg class="icon sm"><use href="#i-download"/></svg><span data-i18n="mods.update_now"></span></button>
     </div>
   </div>
 </div>

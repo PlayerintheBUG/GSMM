@@ -475,6 +475,11 @@ table.table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .modal-head .btn { margin-left: auto; }
 .modal-body { padding: 8px 20px 4px; display: grid; gap: 14px; }
 .modal-body > p { color: var(--muted); font-size: 13px; }
+.mu-sec h5 { font-size: 12.5px; color: var(--text2); margin: 0 0 6px; }
+.mu-sec ul { margin: 0; padding: 0; list-style: none; max-height: 190px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; }
+.mu-sec li { padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 12.5px; overflow-wrap: anywhere; }
+.mu-sec li:last-child { border-bottom: none; }
+.mu-sec li span { display: block; color: var(--muted); font-size: 12px; }
 .modal-foot { display: flex; gap: 8px; justify-content: flex-end; padding: 16px 20px 18px; }
 
 /* ── Toast ────────────────────────────────────────────────────────── */

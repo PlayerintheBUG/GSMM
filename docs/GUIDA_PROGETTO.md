@@ -440,6 +440,10 @@ GSMM rende questo trasparente memorizzando `launch_args_file` nella config.
 - **`install_mod_with_dependencies`** (`:193`): installa la mod e **ricorsivamente le
   dipendenze richieste** (`required`), con set di slug già installati per evitare loop;
   le versioni con `server_side == "unsupported"` vengono **rifiutate** (client-only).
+- `modupdate.rs`: aggiornamento di mod/plugin in tre fasi. `plan_updates` riconosce i jar per
+  hash e sceglie le versioni (mai da release a beta), `StagedUpdate::download` scarica e
+  verifica in una cartella temporanea, `StagedUpdate::commit` scambia i file con rollback e
+  sposta i vecchi in `backups/mods_<data>/`.
 - `list_installed_mods` (`:312`): listing di `mods/` con metadata jar.
 
 ### 4.8 registry — registro multi-server
@@ -531,6 +535,7 @@ rilascia la sessione **solo al proprietario**.
 | `/api/config`, `/api/status`, `/api/stats`, `/api/stats/history` | GET | Config e metriche |
 | `/api/start`, `/api/stop`, `/api/command` | POST | Controllo processo |
 | `/api/mods/search|install|list|remove` | GET/POST | Modrinth |
+| `/api/mods/updates` | GET/POST | Controlla / installa gli aggiornamenti delle mod |
 | `/api/diagnostics` | GET | Rete |
 | `/api/server/upgrade`, `/backup`, `/ram` | POST | Manutenzione |
 | `/ws` | GET (upgrade) | Console live |
@@ -629,10 +634,13 @@ start_web_server (server.rs:344)
 ```text
 (opz.) backup preventivo
 → guardia lock: server attivo? → rifiuta
+→ controlla mod/plugin su Modrinth: incompatibili o rete assente → si ferma
+→ scarica e verifica le nuove mod in una cartella temporanea
 → scarica il NUOVO server con il client del loader scelto → ServerInstall
 → aggiorna SOLO i campi di versione della config (mc_version, loader, server_jar,
   launch_args_file) e salva atomicamente
-→ world/, mods/ e server.properties restano intatti
+→ scambia i jar in mods/ o plugins/ (subito prima di salvare la config)
+→ world/ e server.properties restano intatti
 ```
 Nota: `world/` non viene mai toccata — è il motivo per cui l'upgrade è "senza perdita dati".
 I mondi Vanilla/Paper/Fabric sono compatibili tra loro nella pratica; i moddati
