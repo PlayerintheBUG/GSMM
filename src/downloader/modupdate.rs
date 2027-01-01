@@ -90,18 +90,40 @@ fn supports(v: &ModrinthVersion, target: &InstallTarget) -> bool {
         && v.loaders.iter().any(|l| target.loaders.contains(l))
 }
 
-/// Più recente tra le candidate, preferendo il primo loader dell'elenco
-/// (es. "paper" prima di "bukkit").
+const LOADER_NAMES: [&str; 9] = [
+    "neoforge", "fabric", "forge", "quilt", "purpur", "paper", "spigot", "bukkit", "folia",
+];
+
+/// Numero di versione senza il nome del loader: "1.2-paper" e "1.2-spigot"
+/// sono la stessa uscita pubblicata due volte.
+fn release_key(v: &ModrinthVersion) -> String {
+    let mut key = v.version_number.to_lowercase();
+    for l in LOADER_NAMES {
+        key = key.replace(l, "");
+    }
+    alnum(&key)
+}
+
+/// Più recente tra le candidate. Se la stessa uscita è pubblicata per più
+/// loader vince il primo dell'elenco (es. "paper" prima di "bukkit").
 fn newest<'a>(
     candidates: &[&'a ModrinthVersion],
     target: &InstallTarget,
 ) -> Option<&'a ModrinthVersion> {
+    let latest = candidates
+        .iter()
+        .max_by(|a, b| a.date_published.cmp(&b.date_published))?;
+    let key = release_key(latest);
+    let twins: Vec<_> = candidates
+        .iter()
+        .filter(|v| release_key(v) == key)
+        .collect();
     target.loaders.iter().find_map(|l| {
-        candidates
+        twins
             .iter()
             .filter(|v| v.loaders.contains(l))
             .max_by(|a, b| a.date_published.cmp(&b.date_published))
-            .copied()
+            .map(|v| **v)
     })
 }
 
@@ -159,7 +181,10 @@ fn name_stem(name: &str) -> String {
     let lower = lower.trim_end_matches(".jar");
     let mut out = String::new();
     for part in lower.split(['-', '_', '+', ' ']) {
-        let digits = part.strip_prefix('v').unwrap_or(part);
+        let digits = part
+            .strip_prefix("mc")
+            .or(part.strip_prefix('v'))
+            .unwrap_or(part);
         if digits.starts_with(|c: char| c.is_ascii_digit()) {
             break;
         }
@@ -210,6 +235,17 @@ fn alnum(s: &str) -> String {
         .collect()
 }
 
+/// true se il jar sembra essere proprio il progetto `slug`: il nome prima della
+/// versione deve coincidere, a parte il loader ("create-fabric-6.jar" sì,
+/// "createaddition-1.jar" no).
+fn is_jar_of(file: &str, slug: &str) -> bool {
+    let (stem, slug) = (alnum(&name_stem(file)), alnum(slug));
+    !slug.is_empty()
+        && stem
+            .strip_prefix(&slug)
+            .is_some_and(|rest| rest.is_empty() || LOADER_NAMES.contains(&rest))
+}
+
 /// Dipendenze richieste da `root` e non ancora presenti, risolte ricorsivamente.
 /// `Ok(Err(motivo))` = non soddisfacibile; `Err` = errore di rete.
 async fn missing_dependencies(
@@ -218,6 +254,7 @@ async fn missing_dependencies(
     target: &InstallTarget,
     present: &HashSet<String>,
     unknown: &[String],
+    notes: &mut Vec<String>,
 ) -> Result<std::result::Result<Vec<ModrinthVersion>, String>> {
     let mut found: Vec<ModrinthVersion> = Vec::new();
     let mut seen: HashSet<String> = HashSet::from([root.project_id.clone()]);
@@ -247,8 +284,11 @@ async fn missing_dependencies(
             return Ok(Err("una dipendenza richiesta non esiste più".into()));
         };
         // Già presente ma scaricata altrove (es. CurseForge): non duplicarla.
-        let slug = alnum(&project.slug);
-        if !slug.is_empty() && unknown.iter().any(|u| alnum(u).starts_with(&slug)) {
+        if let Some(file) = unknown.iter().find(|u| is_jar_of(u, &project.slug)) {
+            notes.push(format!(
+                "{}: dipendenza richiesta, considerata già presente ({})",
+                project.title, file
+            ));
             continue;
         }
         if project.server_side == "unsupported" {
@@ -333,20 +373,24 @@ pub async fn plan_updates(client: &ModrinthClient, target: &InstallTarget) -> Re
             }
         };
 
-        let deps = match missing_dependencies(client, new, target, &present, &plan.summary.unknown)
-            .await?
-        {
-            Ok(d) => d,
-            Err(reason) => {
-                for n in names() {
-                    plan.summary.skipped.push(format!("{}: {}", n, reason));
+        let mut notes = Vec::new();
+        let unknown = &plan.summary.unknown;
+        let deps =
+            match missing_dependencies(client, new, target, &present, unknown, &mut notes).await? {
+                Ok(d) => {
+                    plan.summary.skipped.extend(notes);
+                    d
                 }
-                if !supports(current, target) {
-                    plan.summary.incompatible.extend(names());
+                Err(reason) => {
+                    for n in names() {
+                        plan.summary.skipped.push(format!("{}: {}", n, reason));
+                    }
+                    if !supports(current, target) {
+                        plan.summary.incompatible.extend(names());
+                    }
+                    continue;
                 }
-                continue;
-            }
-        };
+            };
 
         for (path, hash, version) in files {
             let Some(file) = matching_file(version, hash, new) else {
@@ -407,6 +451,39 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Stesso file su disco? Su Windows e macOS "Mod.jar" e "mod.jar" lo sono.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+/// Scambio avvenuto, ancora annullabile finché lo [`StagedUpdate`] esiste.
+#[derive(Debug, Default)]
+pub struct Committed {
+    /// Cartella con i file sostituiti (se ce ne sono).
+    pub old_dir: Option<PathBuf>,
+    moves: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Committed {
+    /// Rimette i vecchi file al loro posto; restituisce quelli non ripristinati.
+    pub fn rollback(self) -> Vec<String> {
+        let lost = undo_moves(&self.moves);
+        if let Some(d) = self.old_dir {
+            let _ = std::fs::remove_dir(d); // solo se vuota
+        }
+        lost
+    }
+}
+
+fn undo_moves(moves: &[(PathBuf, PathBuf)]) -> Vec<String> {
+    moves
+        .iter()
+        .rev()
+        .filter(|(from, to)| move_file(to, from).is_err())
+        .map(|(_, to)| to.display().to_string())
+        .collect()
+}
+
 /// File già scaricati e verificati, pronti per lo scambio. La cartella
 /// temporanea viene eliminata anche se l'aggiornamento si interrompe.
 pub struct StagedUpdate {
@@ -451,7 +528,7 @@ impl StagedUpdate {
         for d in &self.plan.downloads {
             let dest = self.target_dir.join(&d.filename);
             if !seen.insert(d.filename.to_lowercase())
-                || (dest.exists() && !self.plan.remove.contains(&dest))
+                || (dest.exists() && !self.plan.remove.iter().any(|r| same_file(r, &dest)))
             {
                 anyhow::bail!(
                     "Esiste già un altro file chiamato '{}': spostalo o rimuovilo e riprova.",
@@ -463,8 +540,7 @@ impl StagedUpdate {
     }
 
     /// Scambia i file. Se qualcosa va storto i vecchi jar tornano al loro posto.
-    /// Restituisce la cartella con i file sostituiti (se ce ne sono).
-    pub fn commit(&self, server_dir: &Path) -> Result<Option<PathBuf>> {
+    pub fn commit(&self, server_dir: &Path) -> Result<Committed> {
         // Ricontrollo: il server potrebbe essere partito durante i download.
         if let Some(pid) = crate::core::process::running_java_pid(server_dir) {
             anyhow::bail!(
@@ -473,7 +549,7 @@ impl StagedUpdate {
             );
         }
         if self.plan.downloads.is_empty() && self.plan.remove.is_empty() {
-            return Ok(None);
+            return Ok(Committed::default());
         }
         self.check_names()?;
 
@@ -501,12 +577,7 @@ impl StagedUpdate {
         }
         for (i, (from, to)) in moves.iter().enumerate() {
             if let Err(e) = move_file(from, to) {
-                let mut lost = Vec::new();
-                for (from, to) in moves[..i].iter().rev() {
-                    if move_file(to, from).is_err() {
-                        lost.push(to.display().to_string());
-                    }
-                }
+                let lost = undo_moves(&moves[..i]);
                 if !lost.is_empty() {
                     anyhow::bail!(
                         "Aggiornamento fallito su '{}' ({}) e questi file non sono tornati al loro posto: {}",
@@ -524,11 +595,13 @@ impl StagedUpdate {
             }
         }
         prune_old_mods(&backups);
-        if self.plan.remove.is_empty() {
+        let old_dir = if self.plan.remove.is_empty() {
             let _ = std::fs::remove_dir(&old_dir);
-            return Ok(None);
-        }
-        Ok(Some(old_dir))
+            None
+        } else {
+            Some(old_dir)
+        };
+        Ok(Committed { old_dir, moves })
     }
 }
 
@@ -898,6 +971,66 @@ mod tests {
             choose(&mk(1, "26.3", "release"), &[], &t),
             Choice::Incompatible
         );
+    }
+
+    #[tokio::test]
+    async fn committed_update_can_be_undone() {
+        let client = mock(|b| {
+            vec![
+                ver(b, "aaa", 1, "26.4", &["aaa-1.jar"], json!([])),
+                ver(b, "aaa", 2, "26.4", &["aaa-2.jar"], json!([])),
+            ]
+        })
+        .await;
+        let s = Server::new(&["aaa-1.jar"]);
+        let target = s.target("26.4");
+        let plan = plan_updates(&client, &target).await.unwrap();
+        let staged = StagedUpdate::download(&client, &s.0, &target, plan)
+            .await
+            .unwrap();
+        let done = staged.commit(&s.0).unwrap();
+        assert_eq!(s.mods(), ["aaa-2.jar"]);
+        assert!(done.rollback().is_empty());
+        assert_eq!(s.mods(), ["aaa-1.jar"]);
+        assert_eq!(std::fs::read_dir(s.0.join("backups")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn newest_release_wins_over_preferred_loader() {
+        let t = InstallTarget::for_server(Path::new("/x"), "26.4", &LoaderType::Paper).unwrap();
+        let mk = |n: u32, mc: &str, loader: &str, number: &str| -> ModrinthVersion {
+            let mut v = ver("", "p", n, mc, &["p.jar"], json!([]));
+            v["id"] = json!(format!("{loader}-{n}"));
+            v["loaders"] = json!([loader]);
+            v["version_number"] = json!(number);
+            serde_json::from_value(v).unwrap()
+        };
+        let all = [
+            mk(1, "26.4", "paper", "1"),
+            mk(3, "26.4", "spigot", "3"),
+            mk(4, "26.4", "spigot", "4"),
+        ];
+        assert_eq!(choose(&all[1], &all, &t), Choice::Update(&all[2]));
+        assert_eq!(
+            choose(&mk(5, "26.3", "spigot", "5"), &all, &t),
+            Choice::Update(&all[2])
+        );
+        // Stessa uscita per due loader: resta quella di Paper
+        let twins = [
+            mk(6, "26.4", "paper", "6-paper"),
+            mk(7, "26.4", "spigot", "6-spigot"),
+        ];
+        assert_eq!(choose(&twins[0], &twins, &t), Choice::UpToDate);
+        assert_eq!(choose(&all[1], &twins, &t), Choice::Update(&twins[0]));
+    }
+
+    #[test]
+    fn unknown_jar_must_match_whole_name() {
+        assert!(is_jar_of("create-fabric-6.0.jar", "create"));
+        assert!(is_jar_of("create-mc1.21-6.0.jar", "create"));
+        assert!(is_jar_of("fabric-api-0.170.0+26.4.jar", "fabric-api"));
+        assert!(!is_jar_of("createaddition-1.jar", "create"));
+        assert!(!is_jar_of("mia.jar", "create"));
     }
 
     #[test]

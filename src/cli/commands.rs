@@ -704,7 +704,8 @@ pub async fn update_mods_core(server_dir: &Path) -> Result<UpdateSummary> {
     let plan = plan_updates(&client, &target).await?;
     let mut summary = plan.summary.clone();
     let staged = StagedUpdate::download(&client, server_dir, &target, plan).await?;
-    summary.old_files_dir = staged.commit(server_dir)?.map(|p| p.display().to_string());
+    let committed = staged.commit(server_dir)?;
+    summary.old_files_dir = committed.old_dir.map(|p| p.display().to_string());
     Ok(summary)
 }
 
@@ -846,8 +847,8 @@ pub async fn upgrade_server_core(
         );
     }
 
-    // Mod/plugin scaricati e verificati PRIMA di toccare il server; lo scambio
-    // avviene solo dopo che il nuovo server è stato installato.
+    // Mod/plugin scaricati, verificati e scambiati PRIMA di toccare il server:
+    // se lo scambio fallisce non è cambiato nulla, se fallisce il resto si annulla.
     let client = ModrinthClient::new();
     let staged = match content {
         Some((target, plan)) if opts.update_mods => {
@@ -858,33 +859,49 @@ pub async fn upgrade_server_core(
             let staged = StagedUpdate::download(&client, server_dir, &target, plan)
                 .await
                 .context("Aggiornamento di mod/plugin non riuscito, server non modificato")?;
-            Some((staged, summary))
+            let committed = staged.commit(server_dir)?;
+            Some((staged, committed, summary))
         }
         _ => None,
     };
 
     println!("Scaricamento server per MC {} ({loader})...", new_version);
-    let install = install_loader(
-        &loader,
-        new_version,
-        server_dir,
-        config.java_path.as_deref(),
-    )
-    .await?;
+    let installed = async {
+        let install = install_loader(
+            &loader,
+            new_version,
+            server_dir,
+            config.java_path.as_deref(),
+        )
+        .await?;
+        config.mc_version = new_version.to_string();
+        config.loader = loader.clone();
+        config.server_jar = install.jar;
+        config.launch_args_file = install.launch_args_file;
+        config.save_to_dir(server_dir).await
+    }
+    .await;
 
-    let mods = match staged {
-        Some((staged, mut summary)) => {
-            summary.old_files_dir = staged.commit(server_dir)?.map(|p| p.display().to_string());
+    let mods = match (staged, installed) {
+        (Some((_staged, committed, _)), Err(e)) => {
+            let lost = committed.rollback();
+            if lost.is_empty() {
+                return Err(e);
+            }
+            return Err(e.context(format!(
+                "Mod/plugin non tornati al loro posto: {}",
+                lost.join(", ")
+            )));
+        }
+        (Some((_, committed, mut summary)), Ok(_)) => {
+            summary.old_files_dir = committed.old_dir.map(|p| p.display().to_string());
             Some(summary)
         }
-        None => None,
+        (None, r) => {
+            r?;
+            None
+        }
     };
-
-    config.mc_version = new_version.to_string();
-    config.loader = loader;
-    config.server_jar = install.jar;
-    config.launch_args_file = install.launch_args_file;
-    config.save_to_dir(server_dir).await?;
 
     Ok(UpgradeReport {
         message: format!(

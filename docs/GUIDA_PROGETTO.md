@@ -635,11 +635,11 @@ start_web_server (server.rs:344)
 (opz.) backup preventivo
 → guardia lock: server attivo? → rifiuta
 → controlla mod/plugin su Modrinth: incompatibili o rete assente → si ferma
-→ scarica e verifica le nuove mod in una cartella temporanea
+→ scarica e verifica le nuove mod, poi scambia i jar in mods/ o plugins/
+  (se un passo successivo fallisce, i vecchi tornano al loro posto)
 → scarica il NUOVO server con il client del loader scelto → ServerInstall
 → aggiorna SOLO i campi di versione della config (mc_version, loader, server_jar,
   launch_args_file) e salva atomicamente
-→ scambia i jar in mods/ o plugins/ (subito prima di salvare la config)
 → world/ e server.properties restano intatti
 ```
 Nota: `world/` non viene mai toccata — è il motivo per cui l'upgrade è "senza perdita dati".
