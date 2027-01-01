@@ -866,7 +866,7 @@ pub async fn upgrade_server_core(
     };
 
     println!("Scaricamento server per MC {} ({loader})...", new_version);
-    let installed = async {
+    let install_and_save = async {
         let install = install_loader(
             &loader,
             new_version,
@@ -879,8 +879,12 @@ pub async fn upgrade_server_core(
         config.server_jar = install.jar;
         config.launch_args_file = install.launch_args_file;
         config.save_to_dir(server_dir).await
-    }
-    .await;
+    };
+    // Ctrl+C durante il download: annulla anche lo scambio delle mod.
+    let installed = tokio::select! {
+        r = install_and_save => r,
+        Ok(()) = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("Aggiornamento interrotto.")),
+    };
 
     let mods = match (staged, installed) {
         (Some((_staged, committed, _)), Err(e)) => {

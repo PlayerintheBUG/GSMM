@@ -1287,19 +1287,23 @@ async fn upgrade_server(
         None
     };
 
-    match crate::cli::commands::upgrade_server_core(
-        &dir,
-        &payload.version,
-        loader_enum,
-        crate::cli::commands::UpgradeOptions {
-            backup: payload.backup,
-            allow_downgrade: payload.allow_downgrade,
-            ignore_incompatible: payload.ignore_incompatible,
-            update_mods: payload.update_mods,
-        },
-    )
-    .await
-    {
+    // In un task separato: se il browser si chiude axum abbandona l'handler, e
+    // l'aggiornamento resterebbe a metà (mod nuove con il vecchio server).
+    let task = tokio::spawn(async move {
+        crate::cli::commands::upgrade_server_core(
+            &dir,
+            &payload.version,
+            loader_enum,
+            crate::cli::commands::UpgradeOptions {
+                backup: payload.backup,
+                allow_downgrade: payload.allow_downgrade,
+                ignore_incompatible: payload.ignore_incompatible,
+                update_mods: payload.update_mods,
+            },
+        )
+        .await
+    });
+    match task.await.unwrap_or_else(|e| Err(e.into())) {
         Ok(report) => Ok(Json(report)),
         Err(e) => Err(api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
