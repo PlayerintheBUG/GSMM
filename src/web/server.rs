@@ -1209,7 +1209,7 @@ async fn update_mods(
     Json(payload): Json<ServerQuery>,
 ) -> Result<Json<UpdateSummary>, ApiError> {
     let (dir, manager) = resolve_manager(&state, payload.server.as_deref()).await?;
-    if manager.is_running().await {
+    if manager.is_running().await || crate::core::process::running_java_pid(&dir).is_some() {
         return Err(api_error(
             StatusCode::CONFLICT,
             "Arresta il server prima di aggiornare le mod!".to_string(),
