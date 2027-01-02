@@ -89,6 +89,10 @@ pub enum Commands {
         /// Procede anche se alcune mod/plugin non hanno una versione compatibile
         #[arg(long)]
         ignore_incompatible: bool,
+
+        /// Lascia mod/plugin come sono invece di portarli alla nuova versione
+        #[arg(long)]
+        no_update_mods: bool,
     },
 
     /// Backup del mondo e delle configurazioni (crea / elenca / ripristina)
@@ -257,6 +261,13 @@ pub enum ModCommands {
 
     /// Elenca le mod attualmente installate
     List,
+
+    /// Aggiorna mod/plugin installati alla versione più recente compatibile
+    Update {
+        /// Mostra gli aggiornamenti disponibili senza installarli
+        #[arg(long)]
+        check: bool,
+    },
 
     /// Rimuove una mod/plugin installato
     Remove {

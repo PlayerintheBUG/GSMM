@@ -1,6 +1,7 @@
 pub mod fabric;
 pub mod forge;
 pub mod modrinth;
+pub mod modupdate;
 pub mod mojang;
 pub mod neoforge;
 pub mod papermc;

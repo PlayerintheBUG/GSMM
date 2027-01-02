@@ -550,6 +550,7 @@ async function installMod(slug, title, btn) {
 async function loadInstalledMods() {
   if (!currentServer) return;
   const el = $('installed-mods');
+  $('mods-update-btn').style.display = isVanilla() ? 'none' : '';
   if (isVanilla()) { el.innerHTML = emptyState('package', t('mods.vanilla_t'), t('mods.vanilla_d')); $('mods-count').textContent = '0'; return; }
   try {
     const r = await api('GET', `/api/mods/list?${qs()}`);
@@ -573,6 +574,65 @@ async function removeMod(filename) {
   if (!(await confirmDialog(t('mods.remove_confirm_t', { f: filename }), t('mods.remove_confirm'), t('ui.remove')))) return;
   const d = await apiJson('POST', '/api/mods/remove', { filename, server: currentServer });
   if (d) { toast(t('mods.removed'), 'ok'); loadInstalledMods(); }
+}
+
+// Anteprima e risultato usano lo stesso riquadro. I nomi dei file vengono dal
+// disco e da Modrinth: sempre textContent, mai HTML.
+function showModSummary(s, done) {
+  const body = $('mu-body');
+  body.innerHTML = '';
+  const changes = s.updated.length + s.added.length;
+  const text = msg => { const p = document.createElement('p'); p.textContent = msg; body.appendChild(p); };
+  const section = (key, items) => {
+    if (!items.length) return;
+    const sec = document.createElement('div');
+    sec.className = 'mu-sec';
+    const h = document.createElement('h5');
+    h.textContent = t(key, { n: items.length });
+    const ul = document.createElement('ul');
+    items.forEach(it => {
+      const li = document.createElement('li');
+      li.textContent = it.new_file || it;
+      if (it.new_file) { const sub = document.createElement('span'); sub.textContent = `${it.old_version} → ${it.new_version}`; li.appendChild(sub); }
+      ul.appendChild(li);
+    });
+    sec.append(h, ul);
+    body.appendChild(sec);
+  };
+  section(done ? 'mods.upd_updated_done' : 'mods.upd_updated', s.updated);
+  section('mods.upd_added', s.added);
+  section('mods.upd_incompatible', s.incompatible);
+  section('mods.upd_skipped', s.skipped);
+  section('mods.upd_unknown', s.unknown);
+  if (s.up_to_date.length) text(t('mods.upd_current', { n: s.up_to_date.length }));
+  if (s.old_files_dir) text(t('mods.upd_old', { d: s.old_files_dir }));
+  const canApply = !done && changes > 0;
+  if (canApply && isRunning) text(t('mods.upd_stop'));
+  $('mu-title').textContent = t(!changes ? 'mods.update_none_t' : done ? 'mods.update_done_t' : 'mods.update_avail_t');
+  $('mu-ok').style.display = canApply ? '' : 'none';
+  $('mu-ok').disabled = isRunning;
+  $('mu-close').textContent = t(canApply ? 'ui.cancel' : 'ui.close');
+  openModal('mods-update-modal');
+}
+
+let modUpdateServer = null;
+async function checkModUpdates() {
+  if (!currentServer) return;
+  const btn = $('mods-update-btn'), server = currentServer;
+  btn.disabled = true;
+  toast(t('mods.checking'), 'info');
+  const s = await apiJson('GET', `/api/mods/updates?${qs()}`);
+  btn.disabled = false;
+  if (!s || server !== currentServer) return;
+  modUpdateServer = server;
+  showModSummary(s, false);
+}
+async function applyModUpdates() {
+  $('mu-ok').disabled = true;
+  toast(t('mods.updating'), 'info');
+  const s = await apiJson('POST', '/api/mods/updates', { server: modUpdateServer });
+  $('mu-ok').disabled = false;
+  if (s) { showModSummary(s, true); loadInstalledMods(); }
 }
 
 // ── Backup ───────────────────────────────────────────────────────────
@@ -750,11 +810,18 @@ async function upgradeServer() {
   const version = $('upg-version').value.trim();
   if (!version) { toast(t('set.version_required'), 'err'); return; }
   toast(t('set.upgrading'), 'info');
+  $('upg-btn').disabled = true;
   const d = await apiJson('POST', '/api/server/upgrade', {
     version, loader: $('upg-loader').value || null, backup: $('upg-backup').checked,
-    allow_downgrade: $('upg-downgrade').checked, ignore_incompatible: $('upg-ignore').checked, server: currentServer,
+    allow_downgrade: $('upg-downgrade').checked, ignore_incompatible: $('upg-ignore').checked,
+    update_mods: $('upg-mods').checked, server: currentServer,
   });
-  if (d) { toast(d.message || 'OK', 'ok'); loadConfig(); loadServerList(); }
+  $('upg-btn').disabled = false;
+  if (d) {
+    toast(d.message || 'OK', 'ok'); loadConfig(); loadServerList();
+    const m = d.mods;
+    if (m && (m.updated.length || m.added.length || m.incompatible.length || m.skipped.length || m.unknown.length)) showModSummary(m, true);
+  }
 }
 async function unregisterCurrentServer() {
   if (!currentServer) return;

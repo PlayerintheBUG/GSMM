@@ -29,7 +29,8 @@ Progettato per garantire il **minimo consumo di risorse** (~10 MB di RAM, 0% CPU
 * **Integrazione Modrinth (API v2)**:
   * Ricerca e download di **mod** (Fabric/Forge/NeoForge → `mods/`) e **plugin** (Paper/Purpur → `plugins/`) da terminale o browser.
   * Risoluzione automatica di versione, loader e **dipendenze richieste** (es. *Fabric API*), verifica SHA-512 e rimozione della versione precedente della stessa mod.
-  * Prima di un upgrade GSMM controlla che ogni mod/plugin abbia una versione per la nuova versione di Minecraft.
+  * **Aggiornamento di mod e plugin** con `gsmm mod update` o dal pulsante "Aggiorna mod" nella Web UI: scarica tutto e verifica gli hash prima di scambiare i file, e conserva i vecchi jar in `backups/mods_<data>/` (ultime 5 copie).
+  * Quando cambi versione di Minecraft o loader, mod e plugin vengono portati alla versione giusta insieme al server.
 * **Daemon, Auto-Restart & Notifiche**:
   * `gsmm start --daemon` esegue il server come supervisore: log su stdout, arresto graceful con SIGTERM/SIGINT.
   * **Auto-restart** configurabile in caso di crash del processo Java (max 3 tentativi, 5s di distanza); un arresto volontario (`stop` da console, exit code 0) non riavvia.
@@ -217,7 +218,8 @@ gsmm upgrade
 gsmm upgrade --version 26.4 --loader fabric --backup true
 ```
 *Scarica i nuovi file e aggiorna la configurazione mantenendo inalterato il mondo.*
-* Se una mod/plugin non ha una versione per la nuova versione l'upgrade si ferma e la elenca (`--ignore-incompatible` per procedere).
+* Mod e plugin presenti su Modrinth vengono aggiornati insieme al server (`--no-update-mods` per lasciarli come sono). Quelli scaricati altrove vengono elencati: vanno controllati a mano.
+* Se una mod/plugin non ha una versione per la nuova versione, o se Modrinth non risponde, l'upgrade si ferma prima di toccare il server (`--ignore-incompatible` per procedere).
 * Tornare a una versione precedente richiede `--allow-downgrade`: Minecraft non supporta il downgrade dei mondi.
 
 ### 7. Backup del Mondo (`backup`)
@@ -239,6 +241,8 @@ gsmm backup restore world_backup_1765900000.tar.gz
 gsmm mod search "voice chat"       # Cerca mod (o plugin su Paper/Purpur) compatibili su Modrinth
 gsmm mod add simple-voice-chat     # Installa con risoluzione automatica delle dipendenze
 gsmm mod list                      # Elenca il contenuto di mods/ (o plugins/)
+gsmm mod update --check            # Mostra gli aggiornamenti disponibili
+gsmm mod update                    # Aggiorna mod/plugin alla versione più recente compatibile (a server spento)
 gsmm mod remove voicechat          # Rimuove per nome file o per inizio del nome
 ```
 

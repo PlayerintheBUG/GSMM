@@ -26,6 +26,7 @@ use crate::core::config::ServerConfig;
 use crate::core::metrics::MetricsSample;
 use crate::core::process::ServerManager;
 use crate::downloader::modrinth::{resolve_installed_file, InstallTarget, ModrinthClient};
+use crate::downloader::modupdate::UpdateSummary;
 use crate::network::port_check::{generate_diagnostics_report, ServerCheckReport};
 use crate::registry::Registry;
 
@@ -122,6 +123,10 @@ struct MessageResponse {
     message: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct UpgradeRequest {
     version: String,
@@ -131,6 +136,8 @@ struct UpgradeRequest {
     allow_downgrade: bool,
     #[serde(default)]
     ignore_incompatible: bool,
+    #[serde(default = "default_true")]
+    update_mods: bool,
     #[serde(default)]
     server: Option<String>,
 }
@@ -351,6 +358,10 @@ fn build_router(state: AppState) -> Router {
         .route("/api/mods/install", post(install_mod))
         .route("/api/mods/list", get(list_mods))
         .route("/api/mods/remove", post(remove_mod))
+        .route(
+            "/api/mods/updates",
+            get(check_mod_updates).post(update_mods),
+        )
         .route("/api/diagnostics", get(get_diagnostics))
         .route("/api/server/upgrade", post(upgrade_server))
         .route("/api/server/backup", post(trigger_backup))
@@ -1181,6 +1192,35 @@ async fn list_mods(
     }
 }
 
+/// Aggiornamenti disponibili (non modifica nulla).
+async fn check_mod_updates(
+    State(state): State<AppState>,
+    Query(params): Query<ServerQuery>,
+) -> Result<Json<UpdateSummary>, ApiError> {
+    let (dir, _) = resolve_manager(&state, params.server.as_deref()).await?;
+    crate::cli::commands::check_mod_updates(&dir)
+        .await
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", e)))
+}
+
+async fn update_mods(
+    State(state): State<AppState>,
+    Json(payload): Json<ServerQuery>,
+) -> Result<Json<UpdateSummary>, ApiError> {
+    let (dir, manager) = resolve_manager(&state, payload.server.as_deref()).await?;
+    if manager.is_running().await || crate::core::process::running_java_pid(&dir).is_some() {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "Arresta il server prima di aggiornare le mod!".to_string(),
+        ));
+    }
+    crate::cli::commands::update_mods_core(&dir)
+        .await
+        .map(Json)
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{:#}", e)))
+}
+
 async fn remove_mod(
     State(state): State<AppState>,
     Json(payload): Json<ModRemovePayload>,
@@ -1228,7 +1268,7 @@ async fn get_diagnostics(
 async fn upgrade_server(
     State(state): State<AppState>,
     Json(payload): Json<UpgradeRequest>,
-) -> Result<Json<MessageResponse>, ApiError> {
+) -> Result<Json<crate::cli::commands::UpgradeReport>, ApiError> {
     let (dir, manager) = resolve_manager(&state, payload.server.as_deref()).await?;
 
     if manager.is_running().await {
@@ -1247,20 +1287,28 @@ async fn upgrade_server(
         None
     };
 
-    match crate::cli::commands::upgrade_server_core(
-        &dir,
-        &payload.version,
-        loader_enum,
-        crate::cli::commands::UpgradeOptions {
-            backup: payload.backup,
-            allow_downgrade: payload.allow_downgrade,
-            ignore_incompatible: payload.ignore_incompatible,
-        },
-    )
-    .await
-    {
-        Ok(msg) => Ok(Json(MessageResponse { message: msg })),
-        Err(e) => Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    // In un task separato: se il browser si chiude axum abbandona l'handler, e
+    // l'aggiornamento resterebbe a metà (mod nuove con il vecchio server).
+    let task = tokio::spawn(async move {
+        crate::cli::commands::upgrade_server_core(
+            &dir,
+            &payload.version,
+            loader_enum,
+            crate::cli::commands::UpgradeOptions {
+                backup: payload.backup,
+                allow_downgrade: payload.allow_downgrade,
+                ignore_incompatible: payload.ignore_incompatible,
+                update_mods: payload.update_mods,
+            },
+        )
+        .await
+    });
+    match task.await.unwrap_or_else(|e| Err(e.into())) {
+        Ok(report) => Ok(Json(report)),
+        Err(e) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{:#}", e),
+        )),
     }
 }
 

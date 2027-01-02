@@ -27,19 +27,25 @@ pub struct ModrinthSearchHit {
     pub project_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModrinthVersion {
     pub id: String,
     pub project_id: String,
     pub name: String,
     pub version_number: String,
+    /// "release", "beta" o "alpha".
+    #[serde(default)]
+    pub version_type: String,
+    /// Data ISO-8601 in UTC: l'ordine alfabetico è quello cronologico.
+    #[serde(default)]
+    pub date_published: String,
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
     pub files: Vec<ModrinthFile>,
     pub dependencies: Vec<ModrinthDependency>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModrinthFile {
     pub url: String,
     pub filename: String,
@@ -50,7 +56,7 @@ pub struct ModrinthFile {
     pub hashes: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModrinthDependency {
     pub version_id: Option<String>,
     pub project_id: Option<String>,
@@ -59,9 +65,7 @@ pub struct ModrinthDependency {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModrinthProject {
-    #[allow(dead_code)]
     pub slug: String,
-    #[allow(dead_code)]
     pub title: String,
     pub client_side: String,
     pub server_side: String,
@@ -100,7 +104,7 @@ impl InstallTarget {
 }
 
 /// Nome file sicuro: solo il basename, deve essere un .jar.
-fn safe_filename(name: &str) -> Option<String> {
+pub(super) fn safe_filename(name: &str) -> Option<String> {
     let base = Path::new(name.trim())
         .file_name()?
         .to_string_lossy()
@@ -108,20 +112,110 @@ fn safe_filename(name: &str) -> Option<String> {
     (base.to_lowercase().ends_with(".jar") && base != ".jar").then_some(base)
 }
 
+/// Jar presenti in una cartella, riconosciuti tramite hash su Modrinth.
+#[derive(Debug, Default)]
+pub struct IdentifiedJars {
+    /// (file, sha512, versione Modrinth installata)
+    pub known: Vec<(PathBuf, String, ModrinthVersion)>,
+    pub unknown: Vec<PathBuf>,
+}
+
 pub struct ModrinthClient {
     client: Client,
+    base_url: String,
 }
 
 impl ModrinthClient {
     pub fn new() -> Self {
         Self {
             client: http_client(),
+            base_url: MODRINTH_API_URL.to_string(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_base_url(base_url: &str) -> Self {
+        Self {
+            client: Client::builder().no_proxy().build().unwrap(),
+            base_url: base_url.to_string(),
+        }
+    }
+
+    /// GET che distingue "non esiste" (404 → None) dagli errori di rete/API.
+    async fn get_optional<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Option<T>> {
+        let res = self
+            .client
+            .get(format!("{}{}", self.base_url, path))
+            .query(query)
+            .send()
+            .await
+            .context("Modrinth non raggiungibile")?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !res.status().is_success() {
+            anyhow::bail!("Modrinth ha risposto {} per {}", res.status(), path);
+        }
+        Ok(Some(res.json().await.with_context(|| {
+            format!("Risposta di Modrinth non valida per {}", path)
+        })?))
+    }
+
+    pub(super) async fn find_project(&self, id: &str) -> Result<Option<ModrinthProject>> {
+        self.get_optional(&format!("/project/{}", id), &[]).await
+    }
+
+    pub(super) async fn find_version(&self, id: &str) -> Result<Option<ModrinthVersion>> {
+        self.get_optional(&format!("/version/{}", id), &[]).await
+    }
+
+    /// Versioni del progetto per il target (vuoto se non ce ne sono o se il
+    /// progetto è stato rimosso da Modrinth).
+    pub(super) async fn versions_for(
+        &self,
+        project_id: &str,
+        target: &InstallTarget,
+    ) -> Result<Vec<ModrinthVersion>> {
+        let query = [
+            (
+                "game_versions",
+                serde_json::to_string(&[&target.mc_version])?,
+            ),
+            ("loaders", serde_json::to_string(&target.loaders)?),
+        ];
+        Ok(self
+            .get_optional(&format!("/project/{}/version", project_id), &query)
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// Scarica un file e lo mette in `dest` solo dopo averne verificato l'hash:
+    /// un download corrotto non tocca il file già presente.
+    pub(super) async fn download_verified(
+        &self,
+        file: &ModrinthFile,
+        dest: &Path,
+        label: &str,
+    ) -> Result<()> {
+        let tmp = dest.with_extension("gsmm-new");
+        download_file_with_progress(&self.client, &file.url, &tmp, label).await?;
+        if let Some(expected) = file.hashes.get("sha512") {
+            verify_hash(&tmp, expected, "sha512")?;
+        } else if let Some(expected) = file.hashes.get("sha1") {
+            verify_hash(&tmp, expected, "sha1")?;
+        }
+        tokio::fs::rename(&tmp, dest)
+            .await
+            .with_context(|| format!("Impossibile salvare {}", dest.display()))
     }
 
     /// Recupera i metadati del progetto (usato per capire se una mod è utilizzabile lato server).
     pub async fn get_project(&self, slug_or_id: &str) -> Result<ModrinthProject> {
-        let url = format!("{}/project/{}", MODRINTH_API_URL, slug_or_id);
+        let url = format!("{}/project/{}", self.base_url, slug_or_id);
         let res = self.client.get(&url).send().await?;
         if !res.status().is_success() {
             anyhow::bail!(
@@ -153,7 +247,7 @@ impl ModrinthClient {
         facets.push(format!(r#"["versions:{}"]"#, target.mc_version));
 
         let facets_json = format!("[{}]", facets.join(","));
-        let url = format!("{}/search", MODRINTH_API_URL);
+        let url = format!("{}/search", self.base_url);
 
         let res: ModrinthSearchResult = self
             .client
@@ -173,7 +267,7 @@ impl ModrinthClient {
     }
 
     pub async fn get_version_by_id(&self, version_id: &str) -> Result<ModrinthVersion> {
-        let url = format!("{}/version/{}", MODRINTH_API_URL, version_id);
+        let url = format!("{}/version/{}", self.base_url, version_id);
         let res = self.client.get(&url).send().await?;
         if !res.status().is_success() {
             anyhow::bail!(
@@ -191,10 +285,7 @@ impl ModrinthClient {
         project_slug_or_id: &str,
         target: &InstallTarget,
     ) -> Result<ModrinthVersion> {
-        let url = format!(
-            "{}/project/{}/version",
-            MODRINTH_API_URL, project_slug_or_id
-        );
+        let url = format!("{}/project/{}/version", self.base_url, project_slug_or_id);
         let game_versions_json = serde_json::to_string(&vec![&target.mc_version])?;
         let loaders_json = serde_json::to_string(&target.loaders)?;
 
@@ -242,26 +333,34 @@ impl ModrinthClient {
         })
     }
 
-    /// Progetti Modrinth già presenti nella cartella: project_id → file.
-    /// Usa la ricerca per hash (`POST /version_files`): i jar non presenti su
-    /// Modrinth vengono semplicemente ignorati.
-    pub async fn installed_projects(&self, dir: &Path) -> Result<HashMap<String, Vec<PathBuf>>> {
-        let mut by_hash: HashMap<String, PathBuf> = HashMap::new();
-        if dir.exists() {
-            for entry in std::fs::read_dir(dir)?.flatten() {
-                let path = entry.path();
-                let is_jar = path
-                    .extension()
-                    .map(|e| e.eq_ignore_ascii_case("jar"))
-                    .unwrap_or(false);
-                if path.is_file() && is_jar {
-                    if let Ok(h) = super::sha512_file(&path) {
-                        by_hash.insert(h, path);
+    /// Riconosce i jar della cartella con la ricerca per hash
+    /// (`POST /version_files`).
+    pub async fn identify_jars(&self, dir: &Path) -> Result<IdentifiedJars> {
+        // Hash in un thread a parte: con molte mod sono centinaia di MB.
+        let scan = dir.to_path_buf();
+        let by_hash =
+            tokio::task::spawn_blocking(move || -> Result<HashMap<String, Vec<PathBuf>>> {
+                let mut by_hash: HashMap<String, Vec<PathBuf>> = HashMap::new();
+                if scan.exists() {
+                    for entry in std::fs::read_dir(&scan)?.flatten() {
+                        let path = entry.path();
+                        let is_jar = path
+                            .extension()
+                            .map(|e| e.eq_ignore_ascii_case("jar"))
+                            .unwrap_or(false);
+                        if path.is_file() && is_jar {
+                            by_hash
+                                .entry(super::sha512_file(&path)?)
+                                .or_default()
+                                .push(path);
+                        }
                     }
                 }
-            }
-        }
-        let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
+                Ok(by_hash)
+            })
+            .await??;
+
+        let mut out = IdentifiedJars::default();
         if by_hash.is_empty() {
             return Ok(out);
         }
@@ -271,20 +370,33 @@ impl ModrinthClient {
         });
         let res = self
             .client
-            .post(format!("{}/version_files", MODRINTH_API_URL))
+            .post(format!("{}/version_files", self.base_url))
             .json(&body)
             .send()
-            .await?;
+            .await
+            .context("Modrinth non raggiungibile")?;
         if !res.status().is_success() {
             anyhow::bail!("Modrinth version_files ha risposto {}", res.status());
         }
         let map: HashMap<String, ModrinthVersion> = res.json().await?;
-        for (hash, version) in map {
-            if let Some(path) = by_hash.get(&hash) {
-                out.entry(version.project_id)
-                    .or_default()
-                    .push(path.clone());
+        for (hash, paths) in by_hash {
+            for path in paths {
+                match map.get(&hash) {
+                    Some(v) => out.known.push((path, hash.clone(), v.clone())),
+                    None => out.unknown.push(path),
+                }
             }
+        }
+        out.known.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Progetti Modrinth già presenti nella cartella: project_id → file.
+    /// I jar non presenti su Modrinth vengono ignorati.
+    pub async fn installed_projects(&self, dir: &Path) -> Result<HashMap<String, Vec<PathBuf>>> {
+        let mut out: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for (path, _, version) in self.identify_jars(dir).await?.known {
+            out.entry(version.project_id).or_default().push(path);
         }
         Ok(out)
     }
@@ -295,11 +407,13 @@ impl ModrinthClient {
         target: &InstallTarget,
         installed_projects: &mut HashSet<String>,
     ) -> Result<Vec<String>> {
+        // Niente minuscole: gli ID progetto (es. "P7dR8mSH") distinguono le
+        // maiuscole, e per gli slug ci pensa già Modrinth.
         let clean_slug = slug_or_id
             .trim()
             .trim_matches('"')
             .trim_matches('\'')
-            .to_lowercase();
+            .to_string();
         if installed_projects.contains(&clean_slug) {
             return Ok(Vec::new());
         }
@@ -315,9 +429,13 @@ impl ModrinthClient {
         }
 
         let version = self.get_compatible_version(&clean_slug, target).await?;
+        // Lo slug va segnato solo DOPO: se è già un ID progetto (dipendenze),
+        // install_version_files lo crederebbe installato e non farebbe nulla.
+        let files = self
+            .install_version_files(&version, target, installed_projects)
+            .await?;
         installed_projects.insert(clean_slug);
-        self.install_version_files(&version, target, installed_projects)
-            .await
+        Ok(files)
     }
 
     pub async fn install_version_files(
@@ -363,13 +481,8 @@ impl ModrinthClient {
 
         let target_path = target.dir.join(&filename);
         println!("Installazione [{}]...", filename);
-        download_file_with_progress(&self.client, &file.url, &target_path, &filename).await?;
-
-        if let Some(expected) = file.hashes.get("sha512") {
-            verify_hash(&target_path, expected, "sha512")?;
-        } else if let Some(expected) = file.hashes.get("sha1") {
-            verify_hash(&target_path, expected, "sha1")?;
-        }
+        self.download_verified(file, &target_path, &filename)
+            .await?;
 
         for old in previous {
             if old != target_path {
@@ -466,36 +579,6 @@ impl ModrinthClient {
         }
 
         Ok(downloaded_files)
-    }
-
-    /// Per ogni progetto Modrinth installato, indica se esiste una versione
-    /// per la nuova versione MC (usato prima di un upgrade). Restituisce i
-    /// nomi file dei jar SENZA versione compatibile.
-    pub async fn incompatible_with(
-        &self,
-        dir: &Path,
-        new_target: &InstallTarget,
-    ) -> Result<Vec<String>> {
-        let installed = self.installed_projects(dir).await?;
-        let mut missing = Vec::new();
-        for (project_id, files) in installed {
-            if self
-                .get_compatible_version(&project_id, new_target)
-                .await
-                .is_err()
-            {
-                for f in files {
-                    missing.push(
-                        f.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string(),
-                    );
-                }
-            }
-        }
-        missing.sort();
-        Ok(missing)
     }
 
     pub async fn list_installed_mods(mods_dir: &Path) -> Result<Vec<String>> {
